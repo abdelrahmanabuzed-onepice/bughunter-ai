@@ -3,6 +3,8 @@ Database module — SQLite backend for BugHunter AI
 Stores sessions, findings, scan history, and AI analysis results.
 """
 
+from __future__ import annotations
+
 import sqlite3
 import json
 import os

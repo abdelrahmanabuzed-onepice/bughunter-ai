@@ -29,24 +29,39 @@ DEFAULTS = {
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "custom_headers": {},             # e.g. {"X-Bug-Bounty": "HackerOne-username"}
     "follow_redirects": True,
-    "verify_ssl": False,
+    "verify_ssl": True,
 
     # App Settings
     "theme": "dark",
     "font_size": 13,
 }
 
+_ENV_KEY_MAP = {
+    "gemini_api_key": "BUGHUNTER_GEMINI_API_KEY",
+    "openai_api_key": "BUGHUNTER_OPENAI_API_KEY",
+    "github_token": "BUGHUNTER_GITHUB_TOKEN",
+    "virustotal_key": "BUGHUNTER_VIRUSTOTAL_KEY",
+    "urlscan_key": "BUGHUNTER_URLSCAN_KEY",
+    "abuseipdb_key": "BUGHUNTER_ABUSEIPDB_KEY",
+    "greynoise_key": "BUGHUNTER_GREYNOISE_KEY",
+}
+
 
 def load_config() -> dict:
+    cfg = DEFAULTS.copy()
     if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r") as f:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             saved = json.load(f)
-        return {**DEFAULTS, **saved}
-    return DEFAULTS.copy()
+        cfg.update(saved)
+    for key, env_var in _ENV_KEY_MAP.items():
+        env_val = os.environ.get(env_var)
+        if env_val:
+            cfg[key] = env_val
+    return cfg
 
 
 def save_config(cfg: dict):
-    with open(CONFIG_FILE, "w") as f:
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
 
 
