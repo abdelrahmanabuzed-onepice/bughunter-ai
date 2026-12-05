@@ -365,7 +365,7 @@ def audit_http_posture(
     ]
 
     for key, label, sev, cvss, rec in required_headers:
-        if key in hdrs:
+        if str(hdrs.get(key) or "").strip():
             out["headers_present"][label] = hdrs[key]
         else:
             out["headers_missing"].append(label)
@@ -378,13 +378,13 @@ def audit_http_posture(
          "Consider setting Cross-Origin-Resource-Policy: same-origin to prevent unauthorized cross-origin reads."),
     ]
     for key, label, rec in advisory_headers:
-        if key in hdrs:
+        if str(hdrs.get(key) or "").strip():
             out["headers_present"][label] = hdrs[key]
         else:
             out["issues"].append(("INFO", f"Missing Advisory Header: {label}", rec, 0.0))
 
     # HSTS quality checks
-    hsts_val = hdrs.get("strict-transport-security", "")
+    hsts_val = str(hdrs.get("strict-transport-security") or "").strip()
     if hsts_val:
         m_age = re.search(r"max-age\s*=\s*(\d+)", hsts_val, re.I)
         if not m_age or int(m_age.group(1)) < 31536000:
@@ -402,12 +402,17 @@ def audit_http_posture(
             ))
 
     # CSP directive parser
-    csp = hdrs.get("content-security-policy", "")
+    csp_present = "content-security-policy" in hdrs
+    csp = str(hdrs.get("content-security-policy") or "").strip()
     if csp:
         for title, msg in _analyze_csp(csp):
             out["csp_warnings"].append(msg)
             out["issues"].append(("LOW", title, msg, 3.7))
-    elif "content-security-policy-report-only" in hdrs:
+    elif csp_present:
+        msg = "Content-Security-Policy header is present with an empty value, providing no resource or script restrictions."
+        out["csp_warnings"].append(msg)
+        out["issues"].append(("LOW", "Empty Content-Security-Policy Header", msg, 3.7))
+    elif str(hdrs.get("content-security-policy-report-only") or "").strip():
         out["issues"].append((
             "INFO",
             "CSP in Report-Only Mode",

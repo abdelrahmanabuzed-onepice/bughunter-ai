@@ -291,8 +291,8 @@ SECURITY_HEADER_NAMES = [
 def grade_security_headers(headers: dict) -> dict:
     """Evaluate HTTP security headers and compute a percentage score and letter grade."""
     h = {k.lower(): v for k, v in (headers or {}).items()}
-    present = [name for name in SECURITY_HEADER_NAMES if name.lower() in h]
-    missing = [name for name in SECURITY_HEADER_NAMES if name.lower() not in h]
+    present = [name for name in SECURITY_HEADER_NAMES if str(h.get(name.lower()) or "").strip()]
+    missing = [name for name in SECURITY_HEADER_NAMES if not str(h.get(name.lower()) or "").strip()]
     total = len(SECURITY_HEADER_NAMES)
     score = round((len(present) / total) * 100) if total else 0
 

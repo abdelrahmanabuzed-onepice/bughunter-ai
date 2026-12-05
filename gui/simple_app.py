@@ -3,6 +3,8 @@ BugHunter AI v2.0 — Defensive Security Auditing Workstation (Simple Interface)
 Enter an authorized domain or URL and press START AUDIT.
 """
 
+from __future__ import annotations
+
 import customtkinter as ctk
 import tkinter as tk
 import threading

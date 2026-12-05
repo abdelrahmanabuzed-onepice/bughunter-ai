@@ -417,9 +417,11 @@ def audit_redirect_validation(url: str, params: dict, callback=None) -> list[dic
                 verify=_verify_ssl(),
                 allow_redirects=False,
             )
-            loc = resp.headers.get("Location", "")
+            loc = (resp.headers.get("Location", "") or "").strip()
             loc_host = (urlparse(loc).hostname or "").lower()
-            if loc_host == "example.invalid" or "example.invalid" in loc.lower():
+            if not loc_host and loc and not loc.startswith(("/", "?", "#")) and "://" not in loc:
+                loc_host = (urlparse(f"https://{loc}").hostname or "").lower()
+            if loc_host == "example.invalid" or loc_host.endswith(".example.invalid"):
                 _emit(
                     {
                         "type": "Unvalidated Redirect",

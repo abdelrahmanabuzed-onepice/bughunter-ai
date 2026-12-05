@@ -965,3 +965,47 @@ def test_hunt_pipeline_private_target_and_posture_only_modes(tmp_path, monkeypat
     assert "Missing Security Headers" not in vuln_types
     assert "Security Posture" in vuln_types
     assert "Threat Intelligence" in vuln_types
+
+
+def test_python39_annotation_compatibility():
+    import ast
+
+    bad_annotations = []
+    for py_file in sorted(ROOT.rglob("*.py")):
+        if ".git" in py_file.parts or "__pycache__" in py_file.parts:
+            continue
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_file))
+        has_future = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(alias.name == "annotations" for alias in node.names)
+            for node in tree.body
+        )
+        if has_future:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                anns = [
+                    arg.annotation
+                    for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+                    if arg.annotation is not None
+                ]
+                if node.returns is not None:
+                    anns.append(node.returns)
+                for ann in anns:
+                    if any(
+                        isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                        for sub in ast.walk(ann)
+                    ):
+                        bad_annotations.append(f"{py_file.relative_to(ROOT)}:{node.lineno}")
+            elif isinstance(node, ast.AnnAssign) and node.annotation is not None:
+                if any(
+                    isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                    for sub in ast.walk(node.annotation)
+                ):
+                    bad_annotations.append(f"{py_file.relative_to(ROOT)}:{node.lineno}")
+
+    assert bad_annotations == []
+    assert "from __future__ import annotations" in (ROOT / "modules" / "ai_engine" / "engine.py").read_text(encoding="utf-8")
+    assert "from __future__ import annotations" in (ROOT / "gui" / "simple_app.py").read_text(encoding="utf-8")

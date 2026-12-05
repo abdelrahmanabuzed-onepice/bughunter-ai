@@ -89,7 +89,8 @@ bughunter-ai/
 ├── tests/
 │   ├── test_core.py           # Config, DB schema & clipboard unit tests
 │   ├── test_modules.py        # Zero-network tests for rules, scanner, reporter, AI, NVD & pipeline
-│   └── test_posture_audit.py  # Security posture grading, HTML asset rules & free APIs tests
+│   ├── test_posture_audit.py  # Security posture grading, HTML asset rules & free APIs tests
+│   └── test_v2_defensive.py   # Comprehensive zero-network acceptance & integration tests
 ├── config.py                  # Default settings, config.json persistence & BUGHUNTER_* env overrides
 ├── requirements.txt           # Python dependencies
 ├── launch.bat                 # One-click Windows launcher
