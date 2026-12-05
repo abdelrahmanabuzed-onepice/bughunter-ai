@@ -499,9 +499,9 @@ def generate_hackerone(finding: dict, target: str) -> str:
     vuln_type = _finding_type(finding) or "Vulnerability"
     title = _finding_title(finding)
     url = str(finding.get("url") or "").strip() or str(target or "").strip()
-    param = finding.get("parameter", "N/A")
-    payload = finding.get("payload", "N/A")
-    evidence = finding.get("evidence", finding.get("description", ""))
+    param = finding.get("parameter") or "N/A"
+    payload = finding.get("payload") or "N/A"
+    evidence = finding.get("evidence") or finding.get("description") or ""
 
     host, path_and_query = _split_target_url(url)
     if not host and target:
@@ -598,14 +598,14 @@ Parameter: {param}={payload}
 The application should enforce proper validation, encoding, or security controls.
 
 **Actual Result:**
-{finding.get('evidence', 'The application exhibits the reported security misconfiguration.')}
+{finding.get('evidence') or finding.get('description') or 'The application exhibits the reported security misconfiguration.'}
 
 ---
 
 **Evidence Summary:**
 Parameter: `{param}`
 Verification Vector: `{payload}`
-Evidence: {finding.get('evidence', 'N/A')}
+Evidence: {finding.get('evidence') or finding.get('description') or 'N/A'}
 
 ---
 
@@ -651,7 +651,7 @@ def generate_intigriti(finding: dict, target: str) -> str:
 **Observation Steps:**
 1. Navigate to `{url}`
 2. Evaluate parameter `{param}` with `{payload}`
-3. Result: {finding.get('evidence', 'Condition confirmed')}
+3. Result: {finding.get('evidence') or finding.get('description') or 'Condition confirmed'}
 
 ### Impact
 {_get_impact(vuln_type, title)}
@@ -773,7 +773,7 @@ def generate_html(
         safe_url       = esc(f.get("url", ""))
         safe_param     = esc(f.get("parameter", "") or "N/A")
         safe_vector    = esc(f.get("payload", "") or "Passive / Configuration Check")
-        safe_evidence  = esc(f.get("evidence", f.get("description", "")) or "Verified during defensive audit.")
+        safe_evidence  = esc(f.get("evidence") or f.get("description") or "Verified during defensive audit.")
         safe_type      = esc(raw_type)
         safe_owasp_cwe = esc(_get_owasp_cwe(raw_type, raw_title))
         safe_impact    = esc(_get_impact(raw_type, raw_title))

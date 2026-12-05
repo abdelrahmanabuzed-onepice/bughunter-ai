@@ -417,6 +417,9 @@ def audit_redirect_validation(url: str, params: dict, callback=None) -> list[dic
                 verify=_verify_ssl(),
                 allow_redirects=False,
             )
+            status_code = getattr(resp, "status_code", None)
+            if isinstance(status_code, int) and not (300 <= status_code < 400):
+                continue
             loc = (resp.headers.get("Location", "") or "").strip()
             loc_host = (urlparse(loc).hostname or "").lower()
             if not loc_host and loc and not loc.startswith(("/", "?", "#")) and "://" not in loc:

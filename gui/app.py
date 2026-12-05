@@ -134,24 +134,33 @@ class TerminalWidget(ctk.CTkTextbox):
         self.tag_config("bold",    foreground=COLORS["text"])
 
     def log(self, message: str, level: str = "info"):
-        self.configure(state="normal")
-        ts = time.strftime("%H:%M:%S")
-        prefix = {"info": "ℹ", "success": "✓", "warning": "⚠", "error": "✗", "muted": "·"}.get(level, "·")
-        line = f"[{ts}] {prefix} {message}\n"
-        self.insert("end", line, level)
-        self.see("end")
-        self.configure(state="disabled")
+        try:
+            self.configure(state="normal")
+            ts = time.strftime("%H:%M:%S")
+            prefix = {"info": "ℹ", "success": "✓", "warning": "⚠", "error": "✗", "muted": "·"}.get(level, "·")
+            line = f"[{ts}] {prefix} {message}\n"
+            self.insert("end", line, level)
+            self.see("end")
+            self.configure(state="disabled")
+        except (RuntimeError, tk.TclError):
+            pass
 
     def append(self, text: str, tag: str = ""):
-        self.configure(state="normal")
-        self.insert("end", text, tag)
-        self.see("end")
-        self.configure(state="disabled")
+        try:
+            self.configure(state="normal")
+            self.insert("end", text, tag)
+            self.see("end")
+            self.configure(state="disabled")
+        except (RuntimeError, tk.TclError):
+            pass
 
     def clear(self):
-        self.configure(state="normal")
-        self.delete("1.0", "end")
-        self.configure(state="disabled")
+        try:
+            self.configure(state="normal")
+            self.delete("1.0", "end")
+            self.configure(state="disabled")
+        except (RuntimeError, tk.TclError):
+            pass
 
 
 class ResultCard(ctk.CTkFrame):
@@ -214,6 +223,7 @@ class BugHunterApp(ctk.CTk):
         self.minsize(1120, 700)
         self.configure(fg_color=COLORS["bg"])
 
+        self._destroyed = False
         self.current_session_id: int | None = None
         self.current_target = ctk.StringVar(value="")
         self.ai_history: list[dict] = []
@@ -234,6 +244,27 @@ class BugHunterApp(ctk.CTk):
             "muted",
         )
         self._check_ollama_async()
+
+    def destroy(self):
+        self._destroyed = True
+        super().destroy()
+
+    def _safe_after(self, delay_ms: int, func):
+        if getattr(self, "_destroyed", False):
+            return
+
+        def _run():
+            if getattr(self, "_destroyed", False):
+                return
+            try:
+                func()
+            except (RuntimeError, tk.TclError):
+                pass
+
+        try:
+            self.after(delay_ms, _run)
+        except (RuntimeError, tk.TclError):
+            pass
 
     # ── Header ─────────────────────────────────────────────────────────────────
 
@@ -542,7 +573,7 @@ class BugHunterApp(ctk.CTk):
 
     def _load_recent_cves_feed(self):
         cves = get_recent_cves(days=7, results=8)
-        self.after(0, lambda: self._render_recent_cves_feed(cves))
+        self._safe_after(0, lambda: self._render_recent_cves_feed(cves))
 
     def _render_recent_cves_feed(self, cves: list[dict]):
         for w in self.cve_feed_frame.winfo_children():
@@ -743,9 +774,9 @@ class BugHunterApp(ctk.CTk):
                 if self.current_session_id:
                     self._update_sessions_list()
 
-            self.after(0, update_ui)
+            self._safe_after(0, update_ui)
         except Exception as exc:
-            self.after(0, lambda: self.terminal.log(f"Posture Audit error: {exc}", "error"))
+            self._safe_after(0, lambda: self.terminal.log(f"Posture Audit error: {exc}", "error"))
 
     # ── Recon Tab ──────────────────────────────────────────────────────────────
 
@@ -821,14 +852,14 @@ class BugHunterApp(ctk.CTk):
 
     def _do_recon(self, mode: str, domain: str, url: str):
         def write(text: str):
-            self.after(0, lambda t=text: (
+            self._safe_after(0, lambda t=text: (
                 self.recon_output.configure(state="normal"),
                 self.recon_output.insert("end", t + "\n"),
                 self.recon_output.see("end"),
                 self.recon_output.configure(state="disabled"),
             ))
 
-        self.after(0, lambda: (
+        self._safe_after(0, lambda: (
             self.recon_output.configure(state="normal"),
             self.recon_output.delete("1.0", "end"),
             self.recon_output.configure(state="disabled"),
@@ -1029,7 +1060,7 @@ class BugHunterApp(ctk.CTk):
         else:
             results = []
 
-        self.after(0, lambda: self._render_intel_results(results, source))
+        self._safe_after(0, lambda: self._render_intel_results(results, source))
 
     def _render_intel_results(self, results: list, source: str):
         for w in self.intel_results.winfo_children():
@@ -1141,7 +1172,7 @@ class BugHunterApp(ctk.CTk):
             return
         self.terminal.log(f"Checking GitHub for domain secret exposure: {domain}", "info")
         threading.Thread(
-            target=lambda: self.after(
+            target=lambda: self._safe_after(
                 0, lambda: self._render_intel_results(search_secrets_patterns(domain), "GitHub")
             ),
             daemon=True,
@@ -1150,7 +1181,7 @@ class BugHunterApp(ctk.CTk):
     def _search_gh_tools(self, category: str):
         self.terminal.log(f"Searching GitHub for defensive {category} tools...", "info")
         threading.Thread(
-            target=lambda: self.after(
+            target=lambda: self._safe_after(
                 0, lambda: self._render_intel_results(search_security_tools(category), "GitHub")
             ),
             daemon=True,
@@ -1354,7 +1385,7 @@ class BugHunterApp(ctk.CTk):
 
         def on_finding(f: dict):
             total_findings.append(f)
-            self.after(0, lambda fv=f: self._render_scan_finding(fv))
+            self._safe_after(0, lambda fv=f: self._render_scan_finding(fv))
             self.terminal.log(f"[{f['severity']}] {f['type']} at {f['url']}", "warning")
             if self.current_session_id:
                 add_finding(
@@ -1410,7 +1441,7 @@ class BugHunterApp(ctk.CTk):
             "success" if count == 0 else "warning",
         )
         if self.current_session_id:
-            self.after(0, self._update_sessions_list)
+            self._safe_after(0, self._update_sessions_list)
 
     def _render_scan_finding(self, f: dict):
         sev = f.get("severity", "INFO")
@@ -1524,15 +1555,15 @@ class BugHunterApp(ctk.CTk):
         def stream_token(token: str):
             nonlocal streamed
             streamed = True
-            self.after(0, lambda t=token: self._ai_chat_append(t))
+            self._safe_after(0, lambda t=token: self._ai_chat_append(t))
 
         response = chat(message, self.ai_history, stream_callback=stream_token)
         self.ai_history.append({"role": "assistant", "content": response})
 
         if not streamed and response:
-            self.after(0, lambda r=response: self._ai_chat_append(r))
+            self._safe_after(0, lambda r=response: self._ai_chat_append(r))
 
-        self.after(0, lambda: self._ai_chat_append("\n\n"))
+        self._safe_after(0, lambda: self._ai_chat_append("\n\n"))
 
     def _ai_chat_append(self, text: str):
         self.ai_chat_display.configure(state="normal")
@@ -1625,7 +1656,7 @@ class BugHunterApp(ctk.CTk):
 
     def _do_ai_report(self, findings: list[dict], target: str):
         result = generate_report_text(findings, target)
-        self.after(0, lambda: (
+        self._safe_after(0, lambda: (
             self.report_preview.configure(state="normal"),
             self.report_preview.delete("1.0", "end"),
             self.report_preview.insert("end", result),
@@ -1815,27 +1846,33 @@ class BugHunterApp(ctk.CTk):
 
     def _check_ollama(self):
         status = check_ollama_status()
+        if getattr(self, "_destroyed", False):
+            return
         if status["running"]:
             models = ", ".join(status["models"][:3]) or "none"
-            self.after(0, lambda: self.ollama_indicator.configure(
-                text=f"● AI: Ollama ✓ ({models})", text_color=COLORS["green"]
+            self._safe_after(0, lambda: (
+                self.ollama_indicator.configure(
+                    text=f"● AI: Ollama ✓ ({models})", text_color=COLORS["green"]
+                ),
+                self.terminal.log(f"Ollama running — models: {models}", "success"),
             ))
-            self.terminal.log(f"Ollama running — models: {models}", "success")
         else:
             prov = config.get("ai_provider", "ollama")
             if prov == "gemini" and config.get("gemini_api_key"):
-                self.after(0, lambda: self.ollama_indicator.configure(
+                self._safe_after(0, lambda: self.ollama_indicator.configure(
                     text="● AI: Gemini ✓", text_color=COLORS["green"]
                 ))
             elif prov == "openai" and config.get("openai_api_key"):
-                self.after(0, lambda: self.ollama_indicator.configure(
+                self._safe_after(0, lambda: self.ollama_indicator.configure(
                     text="● AI: OpenAI ✓", text_color=COLORS["green"]
                 ))
             else:
-                self.after(0, lambda: self.ollama_indicator.configure(
-                    text="● AI: Offline ⚠", text_color=COLORS["yellow"]
+                self._safe_after(0, lambda: (
+                    self.ollama_indicator.configure(
+                        text="● AI: Offline ⚠", text_color=COLORS["yellow"]
+                    ),
+                    self.terminal.log(
+                        "Ollama not detected. Install from ollama.ai or set a Gemini/OpenAI key in Settings.",
+                        "warning",
+                    ),
                 ))
-                self.terminal.log(
-                    "Ollama not detected. Install from ollama.ai or set a Gemini/OpenAI key in Settings.",
-                    "warning",
-                )

@@ -807,7 +807,8 @@ def run_posture_audit(target_url: str, timeout: float = 10.0) -> dict[str, Any]:
         else {"issues": []}
     )
     http_posture = audit_http_posture(target_url, timeout=timeout)
-    html_assets = audit_html_assets(http_posture.pop("html_body", ""), target_url)
+    html_body = http_posture.pop("html_body", "")
+    html_assets = audit_html_assets(html_body, target_url)
     email_posture = audit_email_security(hostname)
     well_known = audit_well_known(base_url, timeout=min(timeout, 6.0))
     scorecard = compute_security_score(
@@ -840,4 +841,5 @@ def run_posture_audit(target_url: str, timeout: float = 10.0) -> dict[str, Any]:
         "well_known": well_known,
         "scorecard": scorecard,
         "findings": findings,
+        "_baseline_body": html_body or "",
     }

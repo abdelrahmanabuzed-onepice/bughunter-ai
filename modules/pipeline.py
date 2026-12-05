@@ -301,6 +301,7 @@ class HuntPipeline:
         try:
             from modules.recon.posture_audit import run_posture_audit
             posture = run_posture_audit(self.target_url)
+            self._baseline_body = posture.pop("_baseline_body", "") or ""
             self.posture_report = posture
             recon_data["posture"] = {
                 "scorecard": posture.get("scorecard"),
@@ -780,7 +781,8 @@ Based on this defensive assessment, please:
             add_finding(
                 self.session_id, vuln_type=vuln_type, severity=severity,
                 title=title, description=description, url=url,
-                parameter=parameter, payload=payload, cvss_score=cvss
+                parameter=parameter, payload=payload, evidence=description,
+                cvss_score=cvss
             )
         self.on_finding(f)
         return f

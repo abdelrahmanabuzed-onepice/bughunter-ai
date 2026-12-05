@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal enabledelayedexpansion
 cd /d "%~dp0"
 echo ============================================================
 echo  BugHunter AI v2.0 -- Defensive Security Auditing Workstation
@@ -12,41 +12,41 @@ set "EXIT_CODE=1"
 
 if exist "C:\Program Files\Python312\python.exe" (
     "C:\Program Files\Python312\python.exe" "%~dp0main.py"
-    set "EXIT_CODE=%errorlevel%"
+    set "EXIT_CODE=!errorlevel!"
     goto :check_exit
 )
 
 py -3.12 --version >nul 2>nul
 if not errorlevel 1 (
     py -3.12 "%~dp0main.py"
-    set "EXIT_CODE=%errorlevel%"
+    set "EXIT_CODE=!errorlevel!"
     goto :check_exit
 )
 
 if exist "C:\Program Files\Python311\python.exe" (
     "C:\Program Files\Python311\python.exe" "%~dp0main.py"
-    set "EXIT_CODE=%errorlevel%"
+    set "EXIT_CODE=!errorlevel!"
     goto :check_exit
 )
 
 py -3.11 --version >nul 2>nul
 if not errorlevel 1 (
     py -3.11 "%~dp0main.py"
-    set "EXIT_CODE=%errorlevel%"
+    set "EXIT_CODE=!errorlevel!"
     goto :check_exit
 )
 
 where py >nul 2>nul
 if not errorlevel 1 (
     py -3 "%~dp0main.py"
-    set "EXIT_CODE=%errorlevel%"
+    set "EXIT_CODE=!errorlevel!"
     goto :check_exit
 )
 
 where python >nul 2>nul
 if not errorlevel 1 (
     python "%~dp0main.py"
-    set "EXIT_CODE=%errorlevel%"
+    set "EXIT_CODE=!errorlevel!"
     goto :check_exit
 )
 
@@ -57,9 +57,9 @@ pause
 exit /b 1
 
 :check_exit
-if not "%EXIT_CODE%"=="0" (
+if not "!EXIT_CODE!"=="0" (
     echo.
-    echo [ERROR] BugHunter AI exited with code %EXIT_CODE%.
+    echo [ERROR] BugHunter AI exited with code !EXIT_CODE!.
     pause
 )
-exit /b %EXIT_CODE%
+exit /b !EXIT_CODE!

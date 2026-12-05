@@ -82,6 +82,7 @@ class BugHunterSimple(ctk.CTk):
         self.minsize(1020, 660)
         self.configure(fg_color=C["bg"])
 
+        self._destroyed = False
         self.pipeline = None
         self.audit_thread = None
         self.is_auditing = False
@@ -94,6 +95,27 @@ class BugHunterSimple(ctk.CTk):
 
         self._build_ui()
         self._check_ai_status()
+
+    def destroy(self):
+        self._destroyed = True
+        super().destroy()
+
+    def _safe_after(self, delay_ms: int, func):
+        if getattr(self, "_destroyed", False):
+            return
+
+        def _run():
+            if getattr(self, "_destroyed", False):
+                return
+            try:
+                func()
+            except (RuntimeError, tk.TclError):
+                pass
+
+        try:
+            self.after(delay_ms, _run)
+        except (RuntimeError, tk.TclError):
+            pass
 
     # ── UI Construction ────────────────────────────────────────────────────────
 
@@ -557,7 +579,7 @@ class BugHunterSimple(ctk.CTk):
 
     def _flash_entry(self):
         self.target_entry.configure(border_color=C["red"])
-        self.after(1000, lambda: self.target_entry.configure(border_color=C["border"]))
+        self._safe_after(1000, lambda: self.target_entry.configure(border_color=C["border"]))
 
     # ── Pipeline Callbacks ────────────────────────────────────────────────────
 
@@ -580,13 +602,13 @@ class BugHunterSimple(ctk.CTk):
                 self._set_status(f"{phase_name}...")
             elif status == "done":
                 self._set_status(f"{phase_name} — Done")
-        self.after(0, update)
+        self._safe_after(0, update)
 
     def _on_log(self, message: str, level: str = "info"):
-        self.after(0, lambda: self.log(message, level))
+        self._safe_after(0, lambda: self.log(message, level))
 
     def _on_finding(self, finding: dict):
-        self.after(0, lambda: self._add_finding_card(finding))
+        self._safe_after(0, lambda: self._add_finding_card(finding))
 
     def _on_done(self, report_paths: dict):
         def finish():
@@ -630,7 +652,7 @@ class BugHunterSimple(ctk.CTk):
             if report_paths.get("html"):
                 webbrowser.open(f"file:///{report_paths['html'].replace(os.sep, '/')}")
 
-        self.after(0, finish)
+        self._safe_after(0, finish)
 
     # ── UI Updates ─────────────────────────────────────────────────────────────
 
@@ -720,7 +742,7 @@ class BugHunterSimple(ctk.CTk):
             self.update_idletasks()
             if hasattr(self, "copy_log_btn"):
                 self.copy_log_btn.configure(text="✓ Copied")
-                self.after(1500, lambda: self.copy_log_btn.configure(text="📋 Copy"))
+                self._safe_after(1500, lambda: self.copy_log_btn.configure(text="📋 Copy"))
 
     def _bind_clipboard_support(self):
         """Enable Ctrl+C/V/X/A (layout-independent) and right-click menus."""
@@ -843,8 +865,8 @@ class BugHunterSimple(ctk.CTk):
             if self.is_auditing and hasattr(self, "audit_start"):
                 elapsed = int(time.time() - self.audit_start)
                 self.elapsed_lbl.configure(text=f"Elapsed: {elapsed // 60}m {elapsed % 60}s")
-                self.after(1000, tick)
-        self.after(1000, tick)
+                self._safe_after(1000, tick)
+        self._safe_after(1000, tick)
 
     def _open_report(self):
         if self.current_report and self.current_report.get("html"):
@@ -867,19 +889,21 @@ class BugHunterSimple(ctk.CTk):
     def _check_ai_status(self):
         def check():
             status = check_ollama_status()
+            if getattr(self, "_destroyed", False):
+                return
             if status["running"]:
                 model = config.get("ollama_model", "qwen2.5:7b")
-                self.after(0, lambda: self.ai_badge.configure(
+                self._safe_after(0, lambda: self.ai_badge.configure(
                     text=f"  ● AI: {model}  ",
                     text_color=C["green"], fg_color="#052E16"
                 ))
             elif config.get("gemini_api_key"):
-                self.after(0, lambda: self.ai_badge.configure(
+                self._safe_after(0, lambda: self.ai_badge.configure(
                     text="  ● AI: Gemini Ready  ",
                     text_color=C["green"], fg_color="#052E16"
                 ))
             else:
-                self.after(0, lambda: self.ai_badge.configure(
+                self._safe_after(0, lambda: self.ai_badge.configure(
                     text="  ● AI: Offline  ",
                     text_color=C["yellow"], fg_color="#422006"
                 ))
