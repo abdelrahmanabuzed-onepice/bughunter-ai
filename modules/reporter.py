@@ -87,6 +87,7 @@ def generate_markdown(findings: list[dict], target: str, session_notes: str = ""
             f"|-------|-------|",
             f"| **Severity** | {sev} |",
             f"| **Type** | {f.get('vuln_type', '')} |",
+            f"| **OWASP / CWE** | {_get_owasp_cwe(f.get('vuln_type', ''), f.get('title', ''))} |",
             f"| **CVSS Score** | {f.get('cvss_score', f.get('cvss', 'N/A'))} |",
             f"| **URL** | `{f.get('url', '')}` |",
             f"| **Parameter** | `{f.get('parameter', 'N/A')}` |",
@@ -309,6 +310,7 @@ def generate_json_report(
     target: str,
     session_notes: str = "",
     security_headers: dict | None = None,
+    posture_report: dict | None = None,
 ) -> dict:
     """Build a structured JSON-serializable report summary + deduplicated findings."""
     clean_findings = deduplicate_findings(sort_findings(findings))
@@ -335,6 +337,11 @@ def generate_json_report(
             "missing": security_headers.get("missing", []),
             "summary": security_headers.get("summary", ""),
         }
+    if posture_report:
+        report["posture_scorecard"] = posture_report.get("scorecard", {})
+        report["tls"] = posture_report.get("tls", {})
+        report["email_posture"] = posture_report.get("email_posture", {})
+        report["well_known"] = posture_report.get("well_known", {})
     return report
 
 
@@ -345,6 +352,7 @@ def generate_html(
     target: str,
     session_notes: str = "",
     security_headers: dict | None = None,
+    posture_report: dict | None = None,
 ) -> str:
     """Generate a safe, beautiful HTML bug bounty report. All payloads are HTML-escaped."""
     findings = deduplicate_findings(sort_findings(findings))
@@ -458,6 +466,32 @@ def generate_html(
 <div class="panel">
   <div class="panel-title">Session Notes</div>
   <p class="evidence-text">{esc(session_notes)}</p>
+</div>"""
+
+    posture_panel = ""
+    if posture_report:
+        sc = posture_report.get("scorecard", {})
+        tls = posture_report.get("tls", {})
+        email_p = posture_report.get("email_posture", {})
+        wk = posture_report.get("well_known", {})
+        p_grade = esc(sc.get("grade", "N/A"))
+        p_score = esc(str(sc.get("score", 0)))
+        tls_proto = esc(tls.get("protocol") or "N/A")
+        tls_days = tls.get("days_remaining")
+        tls_exp = esc(f"{tls.get('expires_at')} ({tls_days}d left)" if tls.get("expires_at") else "N/A")
+        spf_badge = '<span class="hdr-badge hdr-present">✓ SPF</span>' if email_p.get("spf") else '<span class="hdr-badge hdr-missing">✗ SPF</span>'
+        dmarc_badge = '<span class="hdr-badge hdr-present">✓ DMARC</span>' if email_p.get("dmarc") else '<span class="hdr-badge hdr-missing">✗ DMARC</span>'
+        sec_txt_badge = '<span class="hdr-badge hdr-present">✓ security.txt</span>' if wk.get("security_txt") else '<span class="hdr-badge hdr-missing">✗ security.txt</span>'
+        robots_badge = '<span class="hdr-badge hdr-present">✓ robots.txt</span>' if wk.get("robots_txt") else '<span class="hdr-badge hdr-missing">✗ robots.txt</span>'
+        posture_panel = f"""
+<div class="panel">
+  <div class="panel-title">Defensive Posture Scorecard (v2.0) &mdash; Grade {p_grade} ({p_score}/100)</div>
+  <div class="finding-grid-2">
+    <div>
+      <p class="evidence-text"><strong>TLS Protocol:</strong> {tls_proto} &nbsp;|&nbsp; <strong>Expires:</strong> {tls_exp}</p>
+    </div>
+    <div class="hdr-list">{spf_badge}{dmarc_badge}{sec_txt_badge}{robots_badge}</div>
+  </div>
 </div>"""
 
     return f"""<!DOCTYPE html>
@@ -578,6 +612,7 @@ def generate_html(
 </div>
 
 <div class="stats-grid">{stat_cards}</div>
+{posture_panel}
 {sec_header_panel}
 {notes_panel}
 <div class="panel">
@@ -613,6 +648,7 @@ def export_report(
     session_notes: str = "",
     fmt: str = "html",
     security_headers: dict | None = None,
+    posture_report: dict | None = None,
 ) -> dict:
     os.makedirs(output_dir, exist_ok=True)
     raw_slug = re.sub(r"^https?://", "", target or "", flags=re.IGNORECASE)
@@ -629,10 +665,10 @@ def export_report(
     with open(md_path, "w", encoding="utf-8") as f:
         f.write(generate_markdown(findings, target, session_notes))
     with open(html_path, "w", encoding="utf-8") as f:
-        f.write(generate_html(findings, target, session_notes, security_headers=security_headers))
+        f.write(generate_html(findings, target, session_notes, security_headers=security_headers, posture_report=posture_report))
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(
-            generate_json_report(findings, target, session_notes, security_headers=security_headers),
+            generate_json_report(findings, target, session_notes, security_headers=security_headers, posture_report=posture_report),
             f,
             indent=2,
             default=str,
@@ -726,4 +762,42 @@ def _get_remediation(vuln_type: str) -> str:
         "Exposed Secrets on GitHub": "Rotate all exposed credentials immediately. Add a .gitignore and secret scanning to your CI/CD pipeline.",
         "Forbidden Admin Panel": "Ensure admin interfaces require strong authentication, are not publicly accessible, and are protected by IP allowlisting.",
     }
+    remediations["Security Posture"] = (
+        "Harden TLS (1.2+/1.3), enforce strict security headers (HSTS, CSP, XFO, XCTO), "
+        "add SRI integrity hashes on external scripts, and configure SPF/DMARC DNS policies."
+    )
     return remediations.get(vuln_type, "Apply input validation, follow the principle of least privilege, and consult OWASP guidelines for this vulnerability class.")
+
+
+def _get_owasp_cwe(vuln_type: str, title: str = "") -> str:
+    """Map finding type/title to OWASP Top 10 (2021) and CWE identifier."""
+    t = f"{vuln_type} {title}".lower()
+    if "sql" in t:
+        return "A03:2021 Injection | CWE-89"
+    if "xss" in t or "cross-site scripting" in t:
+        return "A03:2021 Injection | CWE-79"
+    if "ssti" in t or "template" in t:
+        return "A03:2021 Injection | CWE-1336"
+    if "ssrf" in t:
+        return "A10:2021 SSRF | CWE-918"
+    if "lfi" in t or "file inclusion" in t:
+        return "A01:2021 Broken Access Control | CWE-22"
+    if "redirect" in t:
+        return "A01:2021 Broken Access Control | CWE-601"
+    if "cors" in t:
+        return "A05:2021 Security Misconfiguration | CWE-942"
+    if "tls" in t or "mixed content" in t or "insecure form" in t:
+        return "A02:2021 Cryptographic Failures | CWE-319"
+    if "sri" in t or "subresource integrity" in t:
+        return "A08:2021 Software & Data Integrity Failures | CWE-353"
+    if "outdated" in t or "cve" in t:
+        return "A06:2021 Vulnerable & Outdated Components | CWE-1104"
+    if "cookie" in t:
+        return "A05:2021 Security Misconfiguration | CWE-614"
+    if "spf" in t or "dmarc" in t:
+        return "A05:2021 Security Misconfiguration | CWE-290"
+    if "header" in t or "csp" in t or "security posture" in t:
+        return "A05:2021 Security Misconfiguration | CWE-693"
+    if "secret" in t or "github" in t:
+        return "A02:2021 Cryptographic Failures | CWE-798"
+    return "A05:2021 Security Misconfiguration | CWE-16"

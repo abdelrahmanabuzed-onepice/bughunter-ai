@@ -95,7 +95,9 @@ class HuntPipeline:
     """
 
     def __init__(self, target: str, output_dir: str,
-                 on_phase=None, on_log=None, on_finding=None, on_done=None):
+                 on_phase=None, on_log=None, on_finding=None, on_done=None,
+                 skip_ai: bool = False, posture_only: bool = False,
+                 use_free_apis: bool = False, ai_provider: str = "auto"):
         norm = normalize_target(target)
         self.target_url = norm["target_url"]
         self.domain = norm["domain"]
@@ -120,6 +122,11 @@ class HuntPipeline:
         self.urls_to_scan = []
         self.tech_stack = []
         self.security_headers = None
+        self.posture_report = None
+        self.skip_ai = skip_ai
+        self.posture_only = posture_only
+        self.use_free_apis = use_free_apis
+        self.ai_provider = (ai_provider or "auto").lower()
         self.stop_flag = False
 
     # ── Public API ─────────────────────────────────────────────────────────────
@@ -134,10 +141,11 @@ class HuntPipeline:
             if self.stop_flag: return
             self._phase_recon()
             if self.stop_flag: return
-            self._phase_exploit_intel()
-            if self.stop_flag: return
-            self._phase_scan()
-            if self.stop_flag: return
+            if not self.posture_only:
+                self._phase_exploit_intel()
+                if self.stop_flag: return
+                self._phase_scan()
+                if self.stop_flag: return
             self._phase_ai()
             if self.stop_flag: return
             self._phase_report()
@@ -296,6 +304,35 @@ class HuntPipeline:
         except Exception as e:
             self.on_log(f"robots.txt error: {e}", "warning")
 
+        # Defensive Security Posture Audit (TLS, Headers/CSP, Cookies, SPF/DMARC)
+        self.on_log("Running Defensive Security Posture Audit (TLS, CSP, SPF/DMARC)...", "info")
+        try:
+            from modules.recon.posture_audit import run_posture_audit
+            posture = run_posture_audit(self.target_url)
+            self.posture_report = posture
+            recon_data["posture"] = {
+                "scorecard": posture.get("scorecard"),
+                "tls": posture.get("tls"),
+                "email_posture": posture.get("email_posture"),
+                "well_known": posture.get("well_known"),
+            }
+            sc = posture.get("scorecard", {})
+            self.on_log(
+                f"Security Posture Grade: {sc.get('grade', 'N/A')} ({sc.get('score', 0)}/100)",
+                "success" if sc.get("score", 0) >= 75 else "warning",
+            )
+            for pf in posture.get("findings", []):
+                self._make_finding(
+                    vuln_type=pf["vuln_type"],
+                    severity=pf["severity"],
+                    title=pf["title"],
+                    description=pf["description"],
+                    url=pf["url"],
+                    cvss=pf.get("cvss_score", 0.0),
+                )
+        except Exception as e:
+            self.on_log(f"Posture audit error: {e}", "warning")
+
         # Save recon data
         self._save_json("recon.json", recon_data)
         self.on_log(f"Recon complete. {len(self.urls_to_scan)} URLs queued for scanning.", "success")
@@ -363,6 +400,27 @@ class HuntPipeline:
                     )
         except Exception as e:
             self.on_log(f"GitHub search error: {e}", "warning")
+
+        if self.use_free_apis:
+            self.on_log("Querying optional Free Threat-Intel APIs (urlscan.io, VirusTotal, AbuseIPDB)...", "info")
+            try:
+                from modules.intel.free_apis import run_free_intel_apis
+                free_intel = run_free_intel_apis(self.hostname, config)
+                intel_data["free_apis"] = free_intel
+                us = free_intel.get("urlscan", {})
+                if not us.get("error"):
+                    self.on_log(f"  urlscan.io: {us.get('total_scans', 0)} public scan(s) found", "info")
+                for ff in free_intel.get("findings", []):
+                    self._make_finding(
+                        vuln_type=ff["vuln_type"],
+                        severity=ff["severity"],
+                        title=ff["title"],
+                        description=ff["description"],
+                        url=ff["url"],
+                        cvss=ff.get("cvss_score", 0.0),
+                    )
+            except Exception as e:
+                self.on_log(f"Free APIs intel error: {e}", "warning")
 
         self._save_json("intel.json", intel_data)
         self.on_log("Exploit intelligence phase complete.", "success")
@@ -472,13 +530,30 @@ class HuntPipeline:
 
     def _phase_ai(self):
         self.on_phase("ai", "running")
+        if self.skip_ai or self.ai_provider == "off":
+            self.on_log("AI analysis skipped (Fast Mode / Off)", "info")
+            self.on_phase("ai", "done")
+            return
         self.on_log("Sending findings to AI for analysis and enrichment...", "info")
 
         try:
             from modules.ai_engine.engine import chat, check_ollama_status
-            status = check_ollama_status()
-            if not status["running"]:
-                self.on_log("Ollama not running — skipping AI analysis", "warning")
+            chosen = self.ai_provider
+            if chosen == "auto":
+                chosen = config.get("ai_provider", "ollama")
+
+            if chosen == "ollama":
+                status = check_ollama_status()
+                if not status["running"]:
+                    if self.use_free_apis and config.get("gemini_api_key"):
+                        chosen = "gemini"
+                        self.on_log("Ollama offline — falling back to Free Gemini API", "info")
+                    else:
+                        self.on_log("Ollama not running — skipping AI analysis", "warning")
+                        self.on_phase("ai", "done")
+                        return
+            elif chosen == "gemini" and not config.get("gemini_api_key"):
+                self.on_log("Gemini selected but no gemini_api_key configured — skipping AI analysis", "warning")
                 self.on_phase("ai", "done")
                 return
 
@@ -506,8 +581,8 @@ Based on this, please:
 4. Give me 3 specific curl commands to test manually
 5. Write a 2-paragraph executive summary for the bug bounty report"""
 
-            self.on_log("AI analyzing attack surface...", "info")
-            ai_response = chat(prompt)
+            self.on_log(f"AI analyzing attack surface via {chosen}...", "info")
+            ai_response = chat(prompt, provider=chosen)
             self._save_text("ai_analysis.txt", ai_response)
             self.on_log("AI analysis complete.", "success")
 
@@ -553,11 +628,22 @@ Based on this, please:
             with open(md_path, "w", encoding="utf-8") as f:
                 f.write(md)
 
+            # Recompute posture scorecard with all findings before report export
+            if self.posture_report:
+                from modules.recon.posture_audit import compute_security_score
+                self.posture_report["scorecard"] = compute_security_score(
+                    self.posture_report.get("tls", {}),
+                    self.posture_report.get("http_posture", {}),
+                    self.posture_report.get("email_posture", {}),
+                    vuln_findings,
+                )
+
             # Save HTML
             html = generate_html(
                 vuln_findings,
                 self.target_url,
                 security_headers=self.security_headers,
+                posture_report=self.posture_report,
             )
             html_path = os.path.join(self.out_dir, "report.html")
             with open(html_path, "w", encoding="utf-8") as f:
@@ -569,6 +655,7 @@ Based on this, please:
                 vuln_findings,
                 self.target_url,
                 security_headers=self.security_headers,
+                posture_report=self.posture_report,
             )
             self._save_json("report.json", json_report)
             json_path = os.path.join(self.out_dir, "report.json")
@@ -587,6 +674,7 @@ Based on this, please:
                 "urls_scanned": len(self.urls_to_scan),
                 "tech_stack": self.tech_stack,
                 "security_headers": self.security_headers,
+                "posture_scorecard": (self.posture_report or {}).get("scorecard"),
                 "report_html": html_path,
                 "report_md": md_path,
                 "report_json": json_path,

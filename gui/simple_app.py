@@ -144,6 +144,40 @@ class BugHunterSimple(ctk.CTk):
         )
         self.hunt_btn.pack(side="left")
 
+        opts_frame = ctk.CTkFrame(input_inner, fg_color="transparent")
+        opts_frame.pack(side="left", padx=(12, 0))
+        self.skip_ai_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            opts_frame, text="Skip AI", variable=self.skip_ai_var,
+            font=("Inter", 11), text_color=C["text"],
+            checkbox_width=16, checkbox_height=16,
+        ).pack(anchor="w")
+        self.posture_only_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            opts_frame, text="Posture Only", variable=self.posture_only_var,
+            font=("Inter", 11), text_color=C["text"],
+            checkbox_width=16, checkbox_height=16,
+        ).pack(anchor="w", pady=(2, 0))
+        self.free_apis_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            opts_frame, text="Free APIs", variable=self.free_apis_var,
+            font=("Inter", 11), text_color=C["accent"],
+            checkbox_width=16, checkbox_height=16,
+        ).pack(anchor="w", pady=(2, 0))
+
+        self.ai_provider_var = ctk.StringVar(value="auto")
+        ctk.CTkOptionMenu(
+            input_inner,
+            variable=self.ai_provider_var,
+            values=["auto", "ollama", "gemini", "off"],
+            width=95,
+            height=34,
+            font=("Inter", 11),
+            fg_color=C["card"],
+            button_color=C["border"],
+            text_color=C["text"],
+        ).pack(side="left", padx=(10, 0))
+
         # Platform Export Buttons (HackerOne, Bugcrowd, Intigriti)
         self.h1_btn = ctk.CTkButton(
             input_inner,
@@ -388,6 +422,10 @@ class BugHunterSimple(ctk.CTk):
                 on_log=self._on_log,
                 on_finding=self._on_finding,
                 on_done=self._on_done,
+                skip_ai=self.skip_ai_var.get(),
+                posture_only=self.posture_only_var.get(),
+                use_free_apis=self.free_apis_var.get(),
+                ai_provider=self.ai_provider_var.get(),
             )
         except ValueError as exc:
             self._flash_entry()
@@ -808,14 +846,27 @@ class BugHunterSimple(ctk.CTk):
         timeout_e.pack(fill="x", pady=(2, 10))
         timeout_e.insert(0, str(config.get("timeout", 10)))
 
+        vt_key = field("VirusTotal API Key (free — virustotal.com):", "virustotal_key",
+                       config.get("virustotal_key", ""))
+        urlscan_key = field("urlscan.io API Key (optional — urlscan.io):", "urlscan_key",
+                            config.get("urlscan_key", ""))
+        abuse_key = field("AbuseIPDB API Key (free — abuseipdb.com):", "abuseipdb_key",
+                          config.get("abuseipdb_key", ""))
+
         def save():
             config["ollama_model"] = model_var.get()
-            config["ai_provider"] = "ollama"
+            if gemini.get().strip() and self.ai_provider_var.get() == "gemini":
+                config["ai_provider"] = "gemini"
+            else:
+                config["ai_provider"] = config.get("ai_provider", "ollama")
             if h1_username.get():
                 config["hackerone_username"] = h1_username.get().strip()
                 config["custom_headers"]["X-Bug-Bounty"] = f"HackerOne-{h1_username.get().strip()}"
-            if gemini.get(): config["gemini_api_key"] = gemini.get()
-            if github.get():  config["github_token"] = github.get()
+            if gemini.get(): config["gemini_api_key"] = gemini.get().strip()
+            if github.get(): config["github_token"] = github.get().strip()
+            if vt_key.get(): config["virustotal_key"] = vt_key.get().strip()
+            if urlscan_key.get(): config["urlscan_key"] = urlscan_key.get().strip()
+            if abuse_key.get(): config["abuseipdb_key"] = abuse_key.get().strip()
             try: config["timeout"] = int(timeout_e.get())
             except: pass
             save_config(config)

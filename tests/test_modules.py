@@ -497,6 +497,7 @@ def test_payload_generator_context_suggest_and_encoding():
 def test_hunt_pipeline_end_to_end_mocked(tmp_path, monkeypatch):
     from modules.pipeline import HuntPipeline
     from modules.intel import exploitdb, github_search
+    from modules.recon import posture_audit
 
     db_file = tmp_path / "pipe.db"
     monkeypatch.setattr(database, "DB_PATH", str(db_file))
@@ -525,6 +526,7 @@ def test_hunt_pipeline_end_to_end_mocked(tmp_path, monkeypatch):
     monkeypatch.setattr(recon, "wayback_interesting_urls", lambda d: {"params": [], "php_asp": []})
     monkeypatch.setattr(recon, "whois_lookup", lambda d: {"registrar": "Example"})
     monkeypatch.setattr(recon, "get_robots_txt", lambda u: {"disallowed": []})
+    monkeypatch.setattr(posture_audit, "run_posture_audit", lambda u: {"tls": {}, "http_posture": {}, "email_posture": {}, "well_known": {}, "scorecard": {"score": 90, "grade": "A"}, "findings": []})
 
     monkeypatch.setattr(nvd_cve, "search_cves", lambda t, results_per_page=5: [])
     monkeypatch.setattr(exploitdb, "search_exploits", lambda t: [])
@@ -564,6 +566,7 @@ def test_hunt_pipeline_end_to_end_mocked(tmp_path, monkeypatch):
 def test_hunt_pipeline_port_target_uses_hostname_for_dns_and_crtsh(tmp_path, monkeypatch):
     from modules.pipeline import HuntPipeline
     from modules.intel import exploitdb, github_search
+    from modules.recon import posture_audit
 
     db_file = tmp_path / "pipe_port.db"
     monkeypatch.setattr(database, "DB_PATH", str(db_file))
@@ -577,6 +580,7 @@ def test_hunt_pipeline_port_target_uses_hostname_for_dns_and_crtsh(tmp_path, mon
     monkeypatch.setattr(recon, "wayback_interesting_urls", lambda d: (seen_hosts.append(("wayback", d)) or {}))
     monkeypatch.setattr(recon, "whois_lookup", lambda d: (seen_hosts.append(("whois", d)) or {}))
     monkeypatch.setattr(recon, "get_robots_txt", lambda u: {"disallowed": []})
+    monkeypatch.setattr(posture_audit, "run_posture_audit", lambda u: {"tls": {}, "http_posture": {}, "email_posture": {}, "well_known": {}, "scorecard": {"score": 90, "grade": "A"}, "findings": []})
     monkeypatch.setattr(nvd_cve, "search_cves", lambda *a, **kw: [])
     monkeypatch.setattr(exploitdb, "search_exploits", lambda *a, **kw: [])
     monkeypatch.setattr(github_search, "search_secrets_patterns", lambda d: (seen_hosts.append(("github", d)) or []))
