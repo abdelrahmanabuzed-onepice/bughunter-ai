@@ -286,7 +286,16 @@ def analyze_cors_headers(headers: dict, request_origin: str = "") -> dict:
             "acac": acac,
         }
 
-    if request_origin and acao == request_origin:
+    if acao.lower() == "null" and creds_allowed:
+        return {
+            "vulnerable": True,
+            "severity": "HIGH",
+            "issue": "Null Access-Control-Allow-Origin combined with Allow-Credentials: true",
+            "acao": acao,
+            "acac": acac,
+        }
+
+    if request_origin and acao.lower() == request_origin.strip().lower():
         sev = "HIGH" if creds_allowed else "MEDIUM"
         return {
             "vulnerable": True,

@@ -405,8 +405,9 @@ class BugHunterSimple(ctk.CTk):
         self.hunt_start = time.time()
         self._start_timer()
 
-        # Hide placeholder
-        self.findings_placeholder.pack_forget()
+        # Hide placeholder if present
+        if self.findings_placeholder.winfo_exists():
+            self.findings_placeholder.pack_forget()
 
         self.log(f"Starting hunt on: {pipeline.target_url}", "info")
 
@@ -430,11 +431,14 @@ class BugHunterSimple(ctk.CTk):
         # Reset stats
         for lbl in self.stat_labels.values():
             lbl.configure(text="0")
-        # Clear findings
+        # Clear findings (keep placeholder widget intact for subsequent hunts)
         for w in self.findings_scroll.winfo_children():
-            w.destroy()
+            if w is not self.findings_placeholder:
+                w.destroy()
         self.findings_count_lbl.configure(text="0 vulnerabilities")
         self.folder_btn.configure(state="disabled")
+        for btn in (self.report_btn, self.h1_btn, self.bugcrowd_btn, self.intigriti_btn):
+            btn.pack_forget()
         self.current_report = None
 
     def _flash_entry(self):

@@ -7,6 +7,7 @@ Properly HTML-escapes all payload content so XSS payloads don't execute in the r
 from __future__ import annotations
 
 import os
+import re
 import html
 import json
 from datetime import datetime
@@ -589,7 +590,8 @@ def export_report(
     security_headers: dict | None = None,
 ) -> dict:
     os.makedirs(output_dir, exist_ok=True)
-    slug = target.replace("https://","").replace("http://","").replace("/","_").replace(".","_")
+    raw_slug = re.sub(r"^https?://", "", target or "", flags=re.IGNORECASE)
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_slug).strip("_") or "target"
     ts = datetime.now().strftime("%Y%m%d_%H%M")
 
     paths = {}
@@ -644,6 +646,7 @@ def _get_vrt_category(vuln_type: str) -> str:
         "Open Redirect": "Unvalidated Redirects and Forwards > Open Redirect",
         "Server-Side Template Injection (SSTI)": "Server-Side Injection > Server-Side Template Injection",
         "Missing Security Headers": "Misconfiguration > Application Misconfiguration",
+        "CORS Misconfiguration": "Misconfiguration > Cross-Origin Resource Sharing (CORS)",
         "Insecure Cookie": "Broken Authentication > Insecure Cookie Handling",
     }
     return categories.get(vuln_type, "Other")
@@ -657,6 +660,7 @@ def _get_attacker_action(vuln_type: str) -> str:
         "Server-Side Request Forgery (SSRF)": "make the server perform requests to internal infrastructure",
         "Local File Inclusion (LFI)": "read arbitrary files from the server filesystem",
         "Open Redirect": "redirect users to a phishing site from a trusted domain",
+        "CORS Misconfiguration": "read sensitive cross-origin responses from authenticated user sessions",
         "Server-Side Template Injection (SSTI)": "execute arbitrary code on the server",
     }
     return actions.get(vuln_type, "compromise the application")
@@ -672,6 +676,7 @@ def _get_impact(vuln_type: str) -> str:
         "Open Redirect": "Enables phishing by redirecting users from a trusted domain to a malicious site. Can chain with SSRF.",
         "Server-Side Template Injection (SSTI)": "In many template engines, SSTI leads directly to Remote Code Execution (RCE) on the server.",
         "Missing Security Headers": "Absence of security headers exposes users to clickjacking, XSS, and MIME sniffing attacks.",
+        "CORS Misconfiguration": "Permissive cross-origin policies can allow untrusted origins to read sensitive authenticated API responses.",
         "Insecure Cookie": "Session cookies without proper flags can be stolen via XSS or network interception.",
         "Known CVE": "A publicly disclosed vulnerability exists for detected software version. Exploit code may be publicly available.",
         "Exposed Secrets on GitHub": "Credentials, API keys, or tokens referencing this domain may be publicly accessible on GitHub.",
@@ -690,6 +695,7 @@ def _get_remediation(vuln_type: str) -> str:
         "Open Redirect": "Avoid user-supplied URLs for redirects. Use a whitelist of allowed destinations or signed redirect tokens.",
         "Server-Side Template Injection (SSTI)": "Never pass user input to template rendering functions. Use sandboxed templates. Prefer logic-less templating engines.",
         "Missing Security Headers": "Add: X-Frame-Options, X-Content-Type-Options, Strict-Transport-Security, Content-Security-Policy, Referrer-Policy.",
+        "CORS Misconfiguration": "Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins and avoid combining wildcard or null origins with Access-Control-Allow-Credentials: true.",
         "Insecure Cookie": "Set Secure, HttpOnly, and SameSite=Strict flags on all session cookies.",
         "Known CVE": "Update the affected software to the latest patched version immediately. Check vendor security advisories.",
         "Exposed Secrets on GitHub": "Rotate all exposed credentials immediately. Add a .gitignore and secret scanning to your CI/CD pipeline.",

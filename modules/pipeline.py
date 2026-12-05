@@ -7,6 +7,7 @@ Creates a dedicated output folder for every target.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 import json
@@ -31,7 +32,7 @@ PHASES = [
 
 
 def normalize_target(target: str) -> dict:
-    """Normalize a domain or URL into canonical target_url, base_url, domain, scheme, and slug."""
+    """Normalize a domain or URL into canonical target_url, base_url, domain, hostname, scheme, and slug."""
     raw = (target or "").strip()
     if not raw:
         raise ValueError("Target domain or URL cannot be empty.")
@@ -44,13 +45,27 @@ def normalize_target(target: str) -> dict:
     if scheme not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme '{scheme}'. Use http or https.")
 
-    netloc = parsed.netloc.strip().lower()
-    if not netloc:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Credentials/userinfo in target URL are not allowed.")
+
+    raw_netloc = parsed.netloc.strip().lower()
+    if not raw_netloc:
         raise ValueError(f"Invalid target URL '{target}': missing host.")
 
-    # Reject spaces or bare host-less strings
-    if any(ch.isspace() for ch in netloc):
-        raise ValueError(f"Invalid target host '{netloc}'.")
+    if any(ch.isspace() for ch in raw_netloc):
+        raise ValueError(f"Invalid target host '{raw_netloc}'.")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in target '{target}'.") from exc
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ValueError(f"Invalid target URL '{target}': missing hostname.")
+
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{host_part}:{port}" if port is not None else host_part
 
     path = parsed.path or ""
     normalized_url = urlunparse((scheme, netloc, path, "", parsed.query, ""))
@@ -58,11 +73,12 @@ def normalize_target(target: str) -> dict:
         normalized_url = normalized_url[:-1]
 
     base_url = f"{scheme}://{netloc}"
-    slug = netloc.replace(".", "_").replace(":", "_")
+    slug = re.sub(r"[^a-z0-9_-]+", "_", netloc).strip("_") or "target"
     return {
         "target_url": normalized_url,
         "base_url": base_url,
         "domain": netloc,
+        "hostname": hostname,
         "scheme": scheme,
         "slug": slug,
     }
@@ -83,6 +99,7 @@ class HuntPipeline:
         norm = normalize_target(target)
         self.target_url = norm["target_url"]
         self.domain = norm["domain"]
+        self.hostname = norm["hostname"]
         self.base_url = norm["base_url"]
 
         # Output folder: reports/<domain>_<date>/
@@ -161,8 +178,8 @@ class HuntPipeline:
         self.on_log("Enumerating subdomains via crt.sh...", "info")
         try:
             from modules.recon.recon import enumerate_subdomains_crtsh, enumerate_subdomains_dns
-            crt_subs = enumerate_subdomains_crtsh(self.domain)
-            dns_subs = enumerate_subdomains_dns(self.domain,
+            crt_subs = enumerate_subdomains_crtsh(self.hostname)
+            dns_subs = enumerate_subdomains_dns(self.hostname,
                 callback=lambda r: self.on_log(f"  ✓ {r['subdomain']} → {r['ips'][0]}", "success"))
             all_subs = {s["subdomain"] for s in crt_subs if "error" not in s}
             all_subs |= {s["subdomain"] for s in dns_subs}
@@ -231,7 +248,7 @@ class HuntPipeline:
         self.on_log("Fetching DNS records...", "info")
         try:
             from modules.recon.recon import get_dns_records
-            dns_records = get_dns_records(self.domain)
+            dns_records = get_dns_records(self.hostname)
             recon_data["dns_records"] = dns_records
         except Exception as e:
             self.on_log(f"DNS records error: {e}", "warning")
@@ -240,7 +257,7 @@ class HuntPipeline:
         self.on_log("Mining Wayback Machine for URLs...", "info")
         try:
             from modules.recon.recon import wayback_interesting_urls
-            wb_cats = wayback_interesting_urls(self.domain)
+            wb_cats = wayback_interesting_urls(self.hostname)
             recon_data["wayback"] = wb_cats
             total_urls = sum(len(v) for v in wb_cats.values())
             self.on_log(f"Wayback: {total_urls} interesting URLs found", "success")
@@ -259,7 +276,7 @@ class HuntPipeline:
         self.on_log("Running WHOIS lookup...", "info")
         try:
             from modules.recon.recon import whois_lookup
-            whois_data = whois_lookup(self.domain)
+            whois_data = whois_lookup(self.hostname)
             recon_data["whois"] = whois_data
         except Exception as e:
             self.on_log(f"WHOIS error: {e}", "warning")
@@ -331,7 +348,7 @@ class HuntPipeline:
         self.on_log(f"Searching GitHub for domain-specific findings...", "info")
         try:
             from modules.intel.github_search import search_secrets_patterns, search_repos
-            secrets = search_secrets_patterns(self.domain)
+            secrets = search_secrets_patterns(self.hostname)
             intel_data["github_secrets"] = secrets
             if secrets and "error" not in secrets[0]:
                 self.on_log(f"  ⚠ Found {len(secrets)} potential secret exposures on GitHub!", "error")

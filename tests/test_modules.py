@@ -86,12 +86,25 @@ def test_normalize_target_canonical_and_edge_cases():
     u = normalize_target("HTTP://App.Example.COM:8080/api/v1?debug=1")
     assert u["scheme"] == "http"
     assert u["domain"] == "app.example.com:8080"
+    assert u["hostname"] == "app.example.com"
     assert u["base_url"] == "http://app.example.com:8080"
     assert u["target_url"] == "http://app.example.com:8080/api/v1?debug=1"
     assert u["slug"] == "app_example_com_8080"
 
 
-@pytest.mark.parametrize("bad_target", ["", "   ", "http://", "ftp://example.com", "https://bad host.com"])
+@pytest.mark.parametrize(
+    "bad_target",
+    [
+        "",
+        "   ",
+        "http://",
+        "https://:8080",
+        "example.com:abc",
+        "https://user:pass@example.com/login",
+        "ftp://example.com",
+        "https://bad host.com",
+    ],
+)
 def test_normalize_target_rejects_empty_and_invalid_inputs(bad_target):
     with pytest.raises(ValueError):
         normalize_target(bad_target)
@@ -142,10 +155,17 @@ def test_cors_analysis_detects_wildcard_credentials_and_reflected_origin():
             "access-control-allow-origin": "https://evil.example",
             "access-control-allow-credentials": "true",
         },
-        request_origin="https://evil.example",
+        request_origin="https://Evil.Example",
     )
     assert reflected["vulnerable"] is True
     assert reflected["severity"] == "HIGH"
+
+    null_origin = recon.analyze_cors_headers({
+        "Access-Control-Allow-Origin": "null",
+        "Access-Control-Allow-Credentials": "true",
+    })
+    assert null_origin["vulnerable"] is True
+    assert null_origin["severity"] == "HIGH"
 
     safe = recon.analyze_cors_headers({"Content-Type": "text/html"})
     assert safe["vulnerable"] is False
@@ -275,13 +295,15 @@ def test_reporter_export_writes_html_md_json_and_platform_templates(tmp_path):
     sec_hdrs = recon.grade_security_headers({"Strict-Transport-Security": "max-age=31536000"})
     paths = reporter.export_report(
         findings,
-        target="https://example.com",
+        target="http://localhost:8000/api?x=1",
         output_dir=str(tmp_path),
         session_notes="Verified scope",
         security_headers=sec_hdrs,
     )
 
     assert Path(paths["html"]).is_file()
+    assert Path(paths["html"]).name.startswith("report_localhost_8000_api_x_1_")
+    assert Path(paths["html"]).stat().st_size > 0
     assert Path(paths["markdown"]).is_file()
     assert Path(paths["json"]).is_file()
     assert (Path(paths["hackerone"]) / "finding_01_medium.md").is_file()
@@ -456,4 +478,39 @@ def test_hunt_pipeline_end_to_end_mocked(tmp_path, monkeypatch):
     assert summary["security_headers"]["grade"] == "D"
     # Missing Security Headers + CORS Misconfiguration
     assert summary["total_findings"] == 2
+
+
+def test_hunt_pipeline_port_target_uses_hostname_for_dns_and_crtsh(tmp_path, monkeypatch):
+    from modules.pipeline import HuntPipeline
+    from modules.intel import exploitdb, github_search
+
+    db_file = tmp_path / "pipe_port.db"
+    monkeypatch.setattr(database, "DB_PATH", str(db_file))
+    database.init_db()
+
+    seen_hosts = []
+    monkeypatch.setattr(recon, "enumerate_subdomains_crtsh", lambda d: (seen_hosts.append(("crtsh", d)) or []))
+    monkeypatch.setattr(recon, "enumerate_subdomains_dns", lambda d, callback=None: (seen_hosts.append(("dns_sub", d)) or []))
+    monkeypatch.setattr(recon, "fingerprint_headers", lambda u: {"error": "mocked offline"})
+    monkeypatch.setattr(recon, "get_dns_records", lambda d: (seen_hosts.append(("dns", d)) or {}))
+    monkeypatch.setattr(recon, "wayback_interesting_urls", lambda d: (seen_hosts.append(("wayback", d)) or {}))
+    monkeypatch.setattr(recon, "whois_lookup", lambda d: (seen_hosts.append(("whois", d)) or {}))
+    monkeypatch.setattr(recon, "get_robots_txt", lambda u: {"disallowed": []})
+    monkeypatch.setattr(nvd_cve, "search_cves", lambda *a, **kw: [])
+    monkeypatch.setattr(exploitdb, "search_exploits", lambda *a, **kw: [])
+    monkeypatch.setattr(github_search, "search_secrets_patterns", lambda d: (seen_hosts.append(("github", d)) or []))
+    monkeypatch.setattr(scanner, "dir_fuzz", lambda u, callback=None: [])
+    monkeypatch.setattr(scanner, "test_sqli", lambda *a, **kw: [])
+    monkeypatch.setattr(scanner, "test_xss", lambda *a, **kw: [])
+    monkeypatch.setattr(scanner, "test_ssrf", lambda *a, **kw: [])
+    monkeypatch.setattr(scanner, "test_lfi", lambda *a, **kw: [])
+    monkeypatch.setattr(scanner, "test_open_redirect", lambda *a, **kw: [])
+    monkeypatch.setattr(scanner, "test_ssti", lambda *a, **kw: [])
+    monkeypatch.setattr(ai_engine, "check_ollama_status", lambda: {"running": False, "models": []})
+
+    pipe = HuntPipeline(target="https://app.example.com:8443/v1", output_dir=str(tmp_path / "reports"))
+    pipe.start()
+
+    assert len(seen_hosts) == 6
+    assert all(host == "app.example.com" for _, host in seen_hosts)
 
