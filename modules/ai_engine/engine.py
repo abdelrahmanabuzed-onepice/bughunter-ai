@@ -2,6 +2,7 @@
 AI Engine — Ollama Local LLM (100% Free, Runs Offline)
 Falls back to Gemini API (free tier) or OpenAI if configured.
 """
+from __future__ import annotations
 
 import requests
 import json
@@ -30,9 +31,9 @@ Format your responses with clear sections:
 Always be specific, technical, and actionable. Think like a senior bug bounty hunter."""
 
 
-def chat(user_message: str, history: list[dict] = None, stream_callback=None) -> str:
+def chat(user_message: str, history: list[dict] = None, stream_callback=None, provider: str | None = None) -> str:
     """Send a message to the configured AI provider and return the response."""
-    provider = config.get("ai_provider", "ollama")
+    provider = provider or config.get("ai_provider", "ollama")
 
     if provider == "ollama":
         return _ollama_chat(user_message, history or [], stream_callback)
@@ -104,17 +105,20 @@ def _gemini_chat(message: str, history: list) -> str:
             contents.append({"role": role, "parts": [{"text": h["content"]}]})
         contents.append({"role": "user", "parts": [{"text": message}]})
 
-        resp = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={key}",
-            json={
-                "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                "contents": contents,
-            },
-            timeout=60
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"]
+        for model_name in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            resp = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={key}",
+                json={
+                    "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                    "contents": contents,
+                },
+                timeout=60
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return data["candidates"][0]["content"]["parts"][0]["text"]
+            if resp.status_code != 404:
+                break
         return f"❌ Gemini API error: HTTP {resp.status_code} — {resp.text[:200]}"
     except Exception as e:
         return f"❌ Gemini error: {e}"
