@@ -9,6 +9,7 @@ if str(ROOT) not in sys.path:
 
 import config
 from db import database
+from gui.clipboard_utils import resolve_ctrl_shortcut
 
 
 def test_default_verify_ssl_enabled():
@@ -48,3 +49,22 @@ def test_database_init_and_schema(tmp_path, monkeypatch):
         assert {"sessions", "findings", "scan_history"}.issubset(tables)
     finally:
         conn.close()
+
+
+def test_ctrl_shortcut_avoids_latin_double_paste_and_supports_arabic_layout():
+    # English layout: Tk class binding handles C/V/X natively -> fallback must return None
+    assert resolve_ctrl_shortcut("v", 86, 0x4, is_text_input=True) is None
+    assert resolve_ctrl_shortcut("c", 67, 0x4, is_text_input=True) is None
+    assert resolve_ctrl_shortcut("x", 88, 0x4, is_text_input=True) is None
+    # Ctrl+A is handled across both layouts
+    assert resolve_ctrl_shortcut("a", 65, 0x4, is_text_input=True) == "select_all"
+
+    # Non-Latin (Arabic) layout: keysym is non-ASCII, keycode fallback handles all 4
+    assert resolve_ctrl_shortcut("Arabic_ra", 86, 0x4, is_text_input=True) == "paste"
+    assert resolve_ctrl_shortcut("Arabic_hah", 67, 0x4, is_text_input=True) == "copy"
+    assert resolve_ctrl_shortcut("Arabic_hamzaonwaw", 88, 0x4, is_text_input=True) == "cut"
+    assert resolve_ctrl_shortcut("Arabic_sheen", 65, 0x4, is_text_input=True) == "select_all"
+
+    # Shift+Ctrl or non-text widgets are ignored
+    assert resolve_ctrl_shortcut("Arabic_ra", 86, 0x5, is_text_input=True) is None
+    assert resolve_ctrl_shortcut("Arabic_ra", 86, 0x4, is_text_input=False) is None

@@ -11,6 +11,7 @@ import os, sys, time, subprocess
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from config import config, save_config
+from gui.clipboard_utils import resolve_ctrl_shortcut
 from modules.pipeline import HuntPipeline, PHASES
 from modules.ai_engine.engine import check_ollama_status, chat
 
@@ -586,7 +587,17 @@ class BugHunterSimple(ctk.CTk):
 
     def _bind_clipboard_support(self):
         """Enable Ctrl+C/V/X/A (layout-independent) and right-click menus."""
+        def _is_masked_entry(w) -> bool:
+            if isinstance(w, tk.Entry):
+                try:
+                    return bool(w.cget("show"))
+                except tk.TclError:
+                    return False
+            return False
+
         def _copy_from_widget(w):
+            if _is_masked_entry(w):
+                return
             try:
                 if isinstance(w, tk.Text):
                     txt = w.get("sel.first", "sel.last")
@@ -635,20 +646,32 @@ class BugHunterSimple(ctk.CTk):
 
         def _on_ctrl_key(event):
             w = event.widget
-            kc = event.keycode
-            if kc == 67:  # C
+            action = resolve_ctrl_shortcut(
+                keysym=getattr(event, "keysym", "") or "",
+                keycode=getattr(event, "keycode", 0),
+                state=getattr(event, "state", 0),
+                is_text_input=isinstance(w, (tk.Entry, tk.Text)),
+            )
+            if action == "copy":
                 _copy_from_widget(w)
                 return "break"
-            if kc == 86:  # V
+            if action == "paste":
                 _paste_into_entry(w)
                 return "break"
-            if kc == 88:  # X
+            if action == "cut":
                 _cut_from_entry(w)
                 return "break"
-            if kc == 65:  # A
+            if action == "select_all":
                 _select_all(w)
                 return "break"
 
+        self._clipboard_actions = {
+            "copy": _copy_from_widget,
+            "paste": _paste_into_entry,
+            "cut": _cut_from_entry,
+            "select_all": _select_all,
+            "on_ctrl_key": _on_ctrl_key,
+        }
         self.bind_all("<Control-KeyPress>", _on_ctrl_key, add="+")
 
         # Right-click menu for Target Entry
