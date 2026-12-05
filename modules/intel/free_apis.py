@@ -3,6 +3,7 @@ Optional Free Threat Intelligence APIs (v2.0)
 - urlscan.io (public search works without key; optional urlscan_key)
 - VirusTotal v3 domain reputation (requires free virustotal_key)
 - AbuseIPDB IP reputation (requires free abuseipdb_key)
+- GreyNoise Community IP classification (requires free greynoise_key)
 All calls are strictly opt-in, passive, read-only, and fail-safe.
 """
 
@@ -100,12 +101,56 @@ def query_abuseipdb(domain: str, api_key: str, timeout: float = 8.0) -> dict[str
         return {"enabled": True, "error": str(exc)}
 
 
+def query_greynoise(domain: str, api_key: str, timeout: float = 8.0) -> dict[str, Any]:
+    """Resolve domain IP and query GreyNoise Community API using a free API key."""
+    if not api_key:
+        return {"enabled": False, "reason": "No GreyNoise API key configured"}
+    host = domain.split(":")[0].lower()
+    try:
+        ip = socket.gethostbyname(host)
+        resp = requests.get(
+            f"https://api.greynoise.io/v3/community/{ip}",
+            headers={
+                "key": api_key,
+                "Accept": "application/json",
+                "User-Agent": "BugHunterAI/2.0",
+            },
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            return {
+                "enabled": True,
+                "ip": ip,
+                "noise": bool(data.get("noise", False)),
+                "riot": bool(data.get("riot", False)),
+                "classification": str(data.get("classification", "unknown")),
+                "name": str(data.get("name", "")),
+                "link": str(data.get("link", "")),
+                "last_seen": str(data.get("last_seen", "")),
+                "message": str(data.get("message", "")),
+            }
+        if resp.status_code == 404:
+            return {
+                "enabled": True,
+                "ip": ip,
+                "noise": False,
+                "riot": False,
+                "classification": "unknown",
+                "message": "IP not observed in GreyNoise",
+            }
+        return {"enabled": True, "ip": ip, "error": f"HTTP {resp.status_code}"}
+    except Exception as exc:
+        return {"enabled": True, "error": str(exc)}
+
+
 def run_free_intel_apis(domain: str, cfg: dict[str, Any]) -> dict[str, Any]:
     """Run all configured/public free threat-intel APIs for a domain."""
     out: dict[str, Any] = {
         "urlscan": query_urlscan(domain, api_key=cfg.get("urlscan_key", "")),
         "virustotal": query_virustotal_domain(domain, api_key=cfg.get("virustotal_key", "")),
         "abuseipdb": query_abuseipdb(domain, api_key=cfg.get("abuseipdb_key", "")),
+        "greynoise": query_greynoise(domain, api_key=cfg.get("greynoise_key", "")),
         "findings": [],
     }
 
@@ -129,6 +174,17 @@ def run_free_intel_apis(domain: str, cfg: dict[str, Any]) -> dict[str, Any]:
             "description": f"Hosting IP ({ab.get('isp', 'Unknown')}, {ab.get('country', '')}) has prior abuse reports.",
             "url": f"https://{domain}",
             "cvss_score": 3.5,
+        })
+
+    gn = out["greynoise"]
+    if gn.get("enabled") and not gn.get("error") and str(gn.get("classification", "")).lower() == "malicious":
+        out["findings"].append({
+            "vuln_type": "Threat Intelligence",
+            "severity": "MEDIUM",
+            "title": f"GreyNoise Classified Hosting IP as Malicious ({gn.get('name') or 'Unknown'})",
+            "description": f"GreyNoise observed scanning/malicious activity for hosting IP (last_seen={gn.get('last_seen', 'N/A')}). {gn.get('message', '')}".strip(),
+            "url": f"https://{domain}",
+            "cvss_score": 5.5,
         })
 
     return out

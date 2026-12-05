@@ -1,15 +1,17 @@
 """
-Report Generator — Professional Bug Bounty Reports
-Supports: HackerOne, Bugcrowd, Intigriti, Synack, Generic formats
-Properly HTML-escapes all payload content so XSS payloads don't execute in the report.
+Report Generator — BugHunter AI v2.0 Defensive Security Assessment Reports
+Generates doctor-ready HTML (with print/PDF CSS), structured JSON, Markdown,
+and platform-specific templates. All untrusted content is strictly HTML-escaped
+and protected by a strict Content Security Policy (script-src 'none').
 """
 
 from __future__ import annotations
 
+import html
+import inspect
+import json
 import os
 import re
-import html
-import json
 from datetime import datetime
 from urllib.parse import urlsplit
 
@@ -22,15 +24,43 @@ SEVERITY_COLORS = {
 }
 
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+PRIORITY_ORDER = {"Immediate": 0, "Short-Term": 1, "Hardening": 2}
 
-# ── Deduplication ──────────────────────────────────────────────────────────────
+GRADE_COLORS = {
+    "A+": "#10B981",
+    "A":  "#10B981",
+    "B":  "#3B82F6",
+    "C":  "#EAB308",
+    "D":  "#F97316",
+    "F":  "#EF4444",
+}
+
+_MULTI_TITLE_TYPES = {"Security Posture", "Threat Intelligence", "Known CVE"}
+
+
+def _finding_type(finding: dict) -> str:
+    return str(finding.get("vuln_type") or finding.get("type") or "").strip()
+
+
+def _finding_title(finding: dict) -> str:
+    vtype = _finding_type(finding)
+    return str(finding.get("title") or vtype or "Security Finding").strip()
+
+
+# ── Deduplication & Sorting ────────────────────────────────────────────────────
 
 def deduplicate_findings(findings: list[dict]) -> list[dict]:
-    """Remove duplicate findings — same vuln type + parameter = one finding."""
+    """Remove duplicate findings while preserving distinct posture/intel/CVE items."""
     seen = set()
     unique = []
-    for f in findings:
-        key = (f.get("vuln_type", ""), f.get("parameter", ""), f.get("url", "").split("?")[0])
+    for f in findings or []:
+        vtype = _finding_type(f)
+        param = str(f.get("parameter", "") or "")
+        base_url = str(f.get("url", "") or "").split("?")[0]
+        if vtype in _MULTI_TITLE_TYPES or (not param and vtype == ""):
+            key = (vtype, param, base_url, _finding_title(f))
+        else:
+            key = (vtype, param, base_url)
         if key not in seen:
             seen.add(key)
             unique.append(f)
@@ -38,34 +68,322 @@ def deduplicate_findings(findings: list[dict]) -> list[dict]:
 
 
 def sort_findings(findings: list[dict]) -> list[dict]:
-    return sorted(findings, key=lambda f: SEVERITY_ORDER.get(f.get("severity", "INFO"), 5))
+    return sorted(
+        findings or [],
+        key=lambda f: SEVERITY_ORDER.get(str(f.get("severity", "INFO")).upper(), 5),
+    )
 
 
 # ── Safe HTML escaping ─────────────────────────────────────────────────────────
 
 def esc(text) -> str:
-    """Escape text for safe HTML embedding — prevents payloads from executing."""
+    """Escape text for safe HTML embedding — prevents injected scripts from executing."""
     return html.escape(str(text or ""), quote=True)
+
+
+# ── Deterministic Grade & Remediation Plan ─────────────────────────────────────
+
+def _fallback_score_to_grade(score: int) -> str:
+    if score >= 95:
+        return "A+"
+    if score >= 85:
+        return "A"
+    if score >= 75:
+        return "B"
+    if score >= 60:
+        return "C"
+    if score >= 45:
+        return "D"
+    return "F"
+
+
+def _grade_to_rating_label(grade: str) -> str:
+    labels = {
+        "A+": "Strong Security Posture",
+        "A":  "Strong Security Posture",
+        "B":  "Good Security Posture (Minor Hardening Recommended)",
+        "C":  "Fair Security Posture (Hardening Required)",
+        "D":  "Weak Security Posture (Prompt Remediation Required)",
+        "F":  "Critical Risk Posture (Immediate Remediation Required)",
+    }
+    return labels.get(str(grade or "").upper(), "Security Posture Assessment")
+
+
+def _build_grade_summary(grade: str, score: int, rating_label: str, findings: list[dict]) -> str:
+    counts = {sev: 0 for sev in SEVERITY_ORDER}
+    for f in findings:
+        sev = str(f.get("severity", "INFO")).upper()
+        if sev in counts:
+            counts[sev] += 1
+    total = len(findings)
+    if total == 0:
+        return (
+            f"Overall defensive posture is Grade {grade} ({score}/100) — {rating_label}. "
+            "No automated security findings were identified during this assessment."
+        )
+    return (
+        f"Overall defensive posture is Grade {grade} ({score}/100) — {rating_label}. "
+        f"{total} deduplicated finding(s) recorded "
+        f"({counts['CRITICAL']} Critical, {counts['HIGH']} High, "
+        f"{counts['MEDIUM']} Medium, {counts['LOW']} Low, {counts['INFO']} Info)."
+    )
+
+
+def resolve_defensive_grade(
+    findings: list[dict],
+    security_headers: dict | None = None,
+    posture_report: dict | None = None,
+) -> dict:
+    """Resolve deterministic A+..F defensive grade, numeric score, rating_label, and summary."""
+    clean_findings = deduplicate_findings(sort_findings(findings or []))
+
+    if isinstance(posture_report, dict):
+        sc = posture_report.get("scorecard")
+        if isinstance(sc, dict) and sc.get("grade") and sc.get("score") is not None and not isinstance(sc.get("score"), bool):
+            try:
+                score = max(0, min(100, int(round(float(sc["score"])))))
+                grade = str(sc["grade"]).strip()
+                if grade and grade.upper() != "N/A":
+                    rating_label = str(sc.get("rating_label") or _grade_to_rating_label(grade))
+                    return {
+                        "grade": grade,
+                        "score": score,
+                        "rating_label": rating_label,
+                        "summary": _build_grade_summary(grade, score, rating_label, clean_findings),
+                    }
+            except (TypeError, ValueError):
+                pass
+
+    # Fallback deterministic computation using posture_audit.compute_security_score when available
+    tls = (posture_report or {}).get("tls") or {"issues": []}
+    email_posture = (posture_report or {}).get("email_posture") or {"issues": []}
+    html_assets = (posture_report or {}).get("html_assets") if isinstance(posture_report, dict) else None
+
+    if isinstance(posture_report, dict) and posture_report.get("http_posture"):
+        http_posture = posture_report["http_posture"]
+        score_findings = clean_findings
+    else:
+        missing_hdrs = list((security_headers or {}).get("missing", []))
+        present_hdrs = {h: "" for h in (security_headers or {}).get("present", [])}
+        http_posture = {
+            "headers_present": present_hdrs,
+            "headers_missing": missing_hdrs,
+            "csp_warnings": [],
+            "cookie_issues": [],
+            "hsts_warnings": [],
+        }
+        # When posture_report is absent, score Security Posture findings directly
+        # (avoiding double-counting Missing Security Headers if security_headers already counted them).
+        score_findings = []
+        for f in clean_findings:
+            vtype = _finding_type(f)
+            if missing_hdrs and vtype == "Missing Security Headers":
+                continue
+            if vtype == "Security Posture":
+                score_findings.append({**f, "vuln_type": "Posture Finding"})
+            else:
+                score_findings.append(f)
+
+    score = None
+    grade = None
+    rating_label = None
+    try:
+        from modules.recon.posture_audit import compute_security_score
+
+        sig = inspect.signature(compute_security_score)
+        if "html_assets" in sig.parameters:
+            sc_out = compute_security_score(
+                tls, http_posture, email_posture, score_findings, html_assets=html_assets
+            )
+        else:
+            sc_out = compute_security_score(tls, http_posture, email_posture, score_findings)
+        score = max(0, min(100, int(sc_out["score"])))
+        grade = str(sc_out["grade"])
+        rating_label = sc_out.get("rating_label") or _grade_to_rating_label(grade)
+    except Exception:
+        score = 100
+        for sev, *_ in tls.get("issues", []):
+            score -= {"HIGH": 20, "MEDIUM": 10, "LOW": 5}.get(str(sev).upper(), 0)
+        missing_count = len(http_posture.get("headers_missing", []))
+        score -= min(24, missing_count * 4)
+        score -= min(10, len(http_posture.get("csp_warnings", [])) * 4)
+        score -= min(10, len(http_posture.get("cookie_issues", [])) * 3)
+        score -= min(6, len(http_posture.get("hsts_warnings", [])) * 3)
+        for sev, *_ in email_posture.get("issues", []):
+            score -= {"MEDIUM": 8, "LOW": 4}.get(str(sev).upper(), 0)
+        for f in score_findings:
+            if _finding_type(f) == "Security Posture":
+                continue
+            sev = str(f.get("severity") or "INFO").upper()
+            score -= {"CRITICAL": 20, "HIGH": 12, "MEDIUM": 6, "LOW": 2}.get(sev, 0)
+        score = max(0, min(100, score))
+        grade = _fallback_score_to_grade(score)
+        rating_label = _grade_to_rating_label(grade)
+
+    return {
+        "grade": grade,
+        "score": score,
+        "rating_label": rating_label,
+        "summary": _build_grade_summary(grade, score, rating_label, clean_findings),
+    }
+
+
+def _severity_to_priority(severity: str) -> str:
+    sev = str(severity or "INFO").upper()
+    if sev in ("CRITICAL", "HIGH"):
+        return "Immediate"
+    if sev == "MEDIUM":
+        return "Short-Term"
+    return "Hardening"
+
+
+def build_remediation_plan(
+    findings: list[dict],
+    posture_report: dict | None = None,
+) -> list[dict]:
+    """Deduplicate and sort remediation recommendations into Immediate, Short-Term, and Hardening."""
+    clean_findings = deduplicate_findings(sort_findings(findings or []))
+    plan: list[dict] = []
+    seen_entries: set[tuple[str, str]] = set()
+
+    def _add_item(sev: str, vtype: str, title: str) -> None:
+        sev_u = str(sev or "INFO").upper()
+        priority = _severity_to_priority(sev_u)
+        owasp_cwe = _get_owasp_cwe(vtype, title)
+        action = _get_remediation(vtype, title)
+        key = (title.lower().strip(), action.lower().strip())
+        if key in seen_entries:
+            return
+        seen_entries.add(key)
+        plan.append({
+            "priority": priority,
+            "severity": sev_u,
+            "title": title,
+            "owasp_cwe": owasp_cwe,
+            "action": action,
+        })
+
+    for f in clean_findings:
+        _add_item(f.get("severity", "INFO"), _finding_type(f), _finding_title(f))
+
+    if isinstance(posture_report, dict):
+        for pf in posture_report.get("findings", []) or []:
+            _add_item(pf.get("severity", "INFO"), _finding_type(pf) or "Security Posture", _finding_title(pf))
+        for section_name in ("tls", "http_posture", "html_assets", "email_posture", "well_known"):
+            section = posture_report.get(section_name)
+            if isinstance(section, dict):
+                for issue in section.get("issues", []) or []:
+                    if isinstance(issue, (tuple, list)) and len(issue) >= 2:
+                        _add_item(str(issue[0]), "Security Posture", str(issue[1]))
+
+    plan.sort(
+        key=lambda item: (
+            PRIORITY_ORDER.get(item["priority"], 9),
+            SEVERITY_ORDER.get(item["severity"], 9),
+        )
+    )
+    return plan
+
+
+def _build_executive_summary(
+    findings: list[dict],
+    target: str,
+    grade_info: dict,
+    security_headers: dict | None = None,
+    posture_report: dict | None = None,
+) -> str:
+    clean = deduplicate_findings(sort_findings(findings or []))
+    counts = {sev: 0 for sev in SEVERITY_ORDER}
+    for f in clean:
+        sev = str(f.get("severity", "INFO")).upper()
+        if sev in counts:
+            counts[sev] += 1
+
+    parts = [
+        f"This defensive security assessment of {target} resulted in an overall grade of "
+        f"{grade_info['grade']} ({grade_info['score']}/100 — {grade_info['rating_label']})."
+    ]
+
+    if clean:
+        parts.append(
+            f"A total of {len(clean)} unique finding(s) were observed: "
+            f"{counts['CRITICAL']} Critical, {counts['HIGH']} High, {counts['MEDIUM']} Medium, "
+            f"{counts['LOW']} Low, and {counts['INFO']} Informational."
+        )
+        urgent = counts["CRITICAL"] + counts["HIGH"]
+        if urgent:
+            parts.append(
+                f"Immediate remediation is recommended for the {urgent} Critical/High-severity "
+                "item(s) before focusing on medium-term hardening controls."
+            )
+        elif counts["MEDIUM"]:
+            parts.append(
+                f"No Critical or High-severity risks were detected; addressing the {counts['MEDIUM']} "
+                "Medium-severity item(s) on a short-term schedule will further strengthen resilience."
+            )
+        else:
+            parts.append(
+                "Only Low/Informational hardening opportunities were observed, indicating a solid defensive baseline."
+            )
+    else:
+        parts.append(
+            "No security findings were recorded during this automated defensive check; "
+            "continue routine patching and periodic posture reviews."
+        )
+
+    extras = []
+    if security_headers:
+        extras.append(f"HTTP Security Headers scored {security_headers.get('grade', 'N/A')} ({security_headers.get('score', 0)}%)")
+    if isinstance(posture_report, dict):
+        tls = posture_report.get("tls") or {}
+        if tls.get("protocol"):
+            extras.append(f"TLS negotiated {tls['protocol']}")
+        email_p = posture_report.get("email_posture") or {}
+        if email_p:
+            spf_txt = "SPF configured" if email_p.get("spf") else "SPF missing"
+            dmarc_txt = "DMARC configured" if email_p.get("dmarc") else "DMARC missing"
+            extras.append(f"Email authentication: {spf_txt}, {dmarc_txt}")
+    if extras:
+        parts.append("Posture highlights: " + "; ".join(extras) + ".")
+
+    return " ".join(parts)
 
 
 # ── Markdown Generator ─────────────────────────────────────────────────────────
 
-def generate_markdown(findings: list[dict], target: str, session_notes: str = "") -> str:
-    findings = deduplicate_findings(sort_findings(findings))
+def generate_markdown(
+    findings: list[dict],
+    target: str,
+    session_notes: str = "",
+    security_headers: dict | None = None,
+    posture_report: dict | None = None,
+) -> str:
+    clean_findings = deduplicate_findings(sort_findings(findings or []))
+    grade_info = resolve_defensive_grade(
+        clean_findings, security_headers=security_headers, posture_report=posture_report
+    )
+    exec_summary = _build_executive_summary(
+        clean_findings, target, grade_info, security_headers=security_headers, posture_report=posture_report
+    )
+    remediation_plan = build_remediation_plan(clean_findings, posture_report=posture_report)
+
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     counts = {}
-    for f in findings:
-        s = f.get("severity", "INFO")
+    for f in clean_findings:
+        s = str(f.get("severity", "INFO")).upper()
         counts[s] = counts.get(s, 0) + 1
 
     lines = [
-        f"# Bug Bounty Report — {target}",
+        f"# Defensive Security Assessment Report — {target}",
         f"**Date:** {now}  ",
         f"**Target:** `{target}`  ",
-        f"**Total Findings:** {len(findings)}  ",
+        f"**Defensive Security Grade:** {grade_info['grade']} ({grade_info['score']}/100) — {grade_info['rating_label']}  ",
+        f"**Total Findings (deduplicated):** {len(clean_findings)}  ",
         "",
         "---",
         "## Executive Summary",
+        "",
+        exec_summary,
         "",
         "| Severity | Count |",
         "|----------|-------|",
@@ -73,41 +391,80 @@ def generate_markdown(findings: list[dict], target: str, session_notes: str = ""
     for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
         if sev in counts:
             lines.append(f"| {sev} | {counts[sev]} |")
+    if not counts:
+        lines.append("| NONE | 0 |")
+
+    if security_headers:
+        lines += [
+            "",
+            f"**Security Header Grade:** {security_headers.get('grade', 'N/A')} ({security_headers.get('score', 0)}%)  ",
+            f"{security_headers.get('summary', '')}",
+        ]
+
+    if isinstance(posture_report, dict) and posture_report.get("scorecard"):
+        sc = posture_report["scorecard"]
+        lines += [
+            "",
+            f"**Defensive Posture Scorecard (v2.0):** Grade {sc.get('grade', 'N/A')} ({sc.get('score', 0)}/100)",
+        ]
 
     if session_notes:
-        lines += ["", f"**Notes:** {session_notes}"]
+        lines += ["", f"**Assessment Notes:** {session_notes}"]
 
-    lines += ["", "---", "## Findings", ""]
-    for i, f in enumerate(findings, 1):
-        sev = f.get("severity", "INFO")
+    lines += ["", "---", "## Prioritized Remediation Plan", ""]
+    if remediation_plan:
+        for priority in ("Immediate", "Short-Term", "Hardening"):
+            group = [item for item in remediation_plan if item["priority"] == priority]
+            if not group:
+                continue
+            lines.append(f"### {priority}")
+            for item in group:
+                lines.append(
+                    f"- **[{item['severity']}] {item['title']}** (`{item['owasp_cwe']}`): {item['action']}"
+                )
+            lines.append("")
+    else:
+        lines += ["No immediate remediation actions are required based on the current scan results.", ""]
+
+    lines += ["---", "## Detailed Findings", ""]
+    if not clean_findings:
+        lines.append("No findings were identified during this assessment.")
+    for i, f in enumerate(clean_findings, 1):
+        sev = str(f.get("severity", "INFO")).upper()
+        vtype = _finding_type(f)
+        title = _finding_title(f)
+        owasp_cwe = _get_owasp_cwe(vtype, title)
+        impact = _get_impact(vtype, title)
+        remediation = _get_remediation(vtype, title)
+        vector = f.get("payload") or "Passive / Configuration Check"
+        observation = f.get("evidence") or f.get("description") or "Defensive condition verified during audit."
+
         lines += [
-            f"### {i}. {f.get('title', f.get('vuln_type', 'Unknown'))}",
+            f"### {i}. {title}",
             "",
-            f"| Field | Value |",
-            f"|-------|-------|",
+            "| Field | Value |",
+            "|-------|-------|",
             f"| **Severity** | {sev} |",
-            f"| **Type** | {f.get('vuln_type', '')} |",
-            f"| **OWASP / CWE** | {_get_owasp_cwe(f.get('vuln_type', ''), f.get('title', ''))} |",
+            f"| **Type** | {vtype} |",
+            f"| **OWASP / CWE** | {owasp_cwe} |",
             f"| **CVSS Score** | {f.get('cvss_score', f.get('cvss', 'N/A'))} |",
             f"| **URL** | `{f.get('url', '')}` |",
-            f"| **Parameter** | `{f.get('parameter', 'N/A')}` |",
+            f"| **Parameter** | `{f.get('parameter', '') or 'N/A'}` |",
             "",
             "**Description:**  ",
-            f"{f.get('description', 'Vulnerability detected during automated scanning.')}",
+            f"{f.get('description', 'Defensive security issue identified during automated auditing.')}",
             "",
-            "**Payload Used:**  ",
-            f"```\n{f.get('payload', 'N/A')}\n```",
+            "**Verification Vector / Evidence:**  ",
+            f"```\n{vector}\n```",
             "",
-            "**Steps to Reproduce:**  ",
-            f"1. Navigate to: `{f.get('url', '')}`",
-            f"2. Set parameter `{f.get('parameter', 'N/A')}` to the payload above",
-            f"3. Observe: {f.get('evidence', f.get('description', 'Unexpected behavior'))}",
+            "**Audit Observation:**  ",
+            f"{observation}",
             "",
             "**Impact:**  ",
-            _get_impact(f.get("vuln_type", "")),
+            impact,
             "",
             "**Remediation:**  ",
-            _get_remediation(f.get("vuln_type", "")),
+            remediation,
             "",
             "---", "",
         ]
@@ -138,9 +495,9 @@ def _split_target_url(raw_url: str) -> tuple[str, str]:
 
 def generate_hackerone(finding: dict, target: str) -> str:
     """Generate a single HackerOne-style report for one finding."""
-    sev = finding.get("severity", "MEDIUM").lower()
     cvss = finding.get("cvss_score", finding.get("cvss", "N/A"))
-    vuln_type = finding.get("vuln_type", "Vulnerability")
+    vuln_type = _finding_type(finding) or "Vulnerability"
+    title = _finding_title(finding)
     url = str(finding.get("url") or "").strip() or str(target or "").strip()
     param = finding.get("parameter", "N/A")
     payload = finding.get("payload", "N/A")
@@ -150,12 +507,12 @@ def generate_hackerone(finding: dict, target: str) -> str:
     if not host and target:
         host, _ = _split_target_url(target)
 
-    return f"""# {finding.get('title', vuln_type)}
+    return f"""# {title}
 
 ## Summary
-{_get_impact(vuln_type)}
+{_get_impact(vuln_type, title)}
 
-A {vuln_type} vulnerability was discovered at `{url}` in the `{param}` parameter. This allows an attacker to {_get_attacker_action(vuln_type)}.
+A {vuln_type} finding was observed at `{url}` in the `{param}` parameter. This could allow an unauthorized party to {_get_attacker_action(vuln_type)}.
 
 ## Severity
 **{finding.get('severity', 'MEDIUM')}** (CVSS {cvss})
@@ -165,11 +522,11 @@ A {vuln_type} vulnerability was discovered at `{url}` in the `{param}` parameter
    ```
    {url}
    ```
-2. Set the `{param}` parameter to the following payload:
+2. Inspect parameter `{param}` with audit input:
    ```
    {payload}
    ```
-3. Observe that {evidence or 'the application responds in a vulnerable manner'}.
+3. Observe that {evidence or 'the application exhibits the reported defensive issue'}.
 
 ## Proof of Concept
 **Request:**
@@ -180,7 +537,7 @@ User-Agent: Mozilla/5.0
 
 ```
 
-**Payload:**
+**Audit Input:**
 ```
 {payload}
 ```
@@ -189,17 +546,17 @@ User-Agent: Mozilla/5.0
 {evidence}
 
 ## Impact
-{_get_impact(vuln_type)}
+{_get_impact(vuln_type, title)}
 
-An attacker who exploits this vulnerability can:
+Potential security impact:
 - {_get_attacker_action(vuln_type).capitalize()}
-- Potentially escalate to further compromise of the application
+- Potentially increase exposure of sensitive application data or controls
 
 ## Remediation
-{_get_remediation(vuln_type)}
+{_get_remediation(vuln_type, title)}
 
 ## References
-- https://owasp.org/www-community/attacks/
+- https://owasp.org/Top10/
 - https://cwe.mitre.org/
 """
 
@@ -207,67 +564,69 @@ An attacker who exploits this vulnerability can:
 # ── Bugcrowd Format ────────────────────────────────────────────────────────────
 
 def generate_bugcrowd(finding: dict, target: str) -> str:
-    """Generate a Bugcrowd-style vulnerability report."""
-    vuln_type = finding.get("vuln_type", "Vulnerability")
+    """Generate a Bugcrowd-style assessment summary."""
+    vuln_type = _finding_type(finding) or "Vulnerability"
+    title = _finding_title(finding)
     url = finding.get("url", target)
     param = finding.get("parameter", "N/A")
     payload = finding.get("payload", "N/A")
 
-    return f"""**Title:** {finding.get('title', vuln_type)}
+    return f"""**Title:** {title}
 
-**VRT Category:** {_get_vrt_category(vuln_type)}
+**VRT Category:** {_get_vrt_category(vuln_type, title)}
 
 **Severity:** {finding.get('severity', 'MEDIUM')} (CVSS {finding.get('cvss_score', finding.get('cvss', 'N/A'))})
 
 ---
 
 **Description:**
-{_get_impact(vuln_type)}
+{_get_impact(vuln_type, title)}
 
-This vulnerability exists in `{url}` via the `{param}` parameter.
+This issue was observed at `{url}` via parameter `{param}`.
 
 ---
 
-**Steps to Reproduce:**
-1. Send the following request:
+**Verification Details:**
+1. Inspect the following endpoint:
 ```
 GET {url}
 Parameter: {param}={payload}
 ```
-2. Observe the response contains evidence of the vulnerability.
+2. Observe the response contains evidence of the condition.
 
 **Expected Result:**
-The application should reject or sanitize the malicious input.
+The application should enforce proper validation, encoding, or security controls.
 
 **Actual Result:**
-{finding.get('evidence', 'The application processes the input unsafely.')}
+{finding.get('evidence', 'The application exhibits the reported security misconfiguration.')}
 
 ---
 
-**Proof of Concept:**
+**Evidence Summary:**
 Parameter: `{param}`
-Payload: `{payload}`
+Verification Vector: `{payload}`
 Evidence: {finding.get('evidence', 'N/A')}
 
 ---
 
 **Remediation:**
-{_get_remediation(vuln_type)}
+{_get_remediation(vuln_type, title)}
 """
 
 
 # ── Intigriti Format ───────────────────────────────────────────────────────────
 
 def generate_intigriti(finding: dict, target: str) -> str:
-    """Generate an Intigriti-style vulnerability report."""
-    vuln_type = finding.get("vuln_type", "Vulnerability")
+    """Generate an Intigriti-style assessment summary."""
+    vuln_type = _finding_type(finding) or "Vulnerability"
+    title = _finding_title(finding)
     url = finding.get("url", target)
     param = finding.get("parameter", "N/A")
     payload = finding.get("payload", "N/A")
 
-    return f"""## Vulnerability Report
+    return f"""## Security Finding Report
 
-**Title:** {finding.get('title', vuln_type)}
+**Title:** {title}
 **Type:** {vuln_type}
 **Severity:** {finding.get('severity', 'MEDIUM')}
 **CVSS Score:** {finding.get('cvss_score', finding.get('cvss', 'N/A'))}
@@ -275,35 +634,37 @@ def generate_intigriti(finding: dict, target: str) -> str:
 ---
 
 ### Description
-{_get_impact(vuln_type)}
+{_get_impact(vuln_type, title)}
 
 ### Affected Endpoint
 - **URL:** `{url}`
 - **Parameter:** `{param}`
 - **Method:** GET
 
-### Proof of Concept
+### Verification Summary
 
-**Payload:**
+**Audit Input:**
 ```
 {payload}
 ```
 
-**Steps:**
+**Observation Steps:**
 1. Navigate to `{url}`
-2. Inject payload `{payload}` into the `{param}` parameter
-3. Result: {finding.get('evidence', 'Vulnerability confirmed')}
+2. Evaluate parameter `{param}` with `{payload}`
+3. Result: {finding.get('evidence', 'Condition confirmed')}
 
 ### Impact
-{_get_impact(vuln_type)}
+{_get_impact(vuln_type, title)}
 
 ### Suggested Fix
-{_get_remediation(vuln_type)}
+{_get_remediation(vuln_type, title)}
 
 ### References
 - OWASP: https://owasp.org
 """
 
+
+# ── JSON Generator ─────────────────────────────────────────────────────────────
 
 def generate_json_report(
     findings: list[dict],
@@ -312,20 +673,41 @@ def generate_json_report(
     security_headers: dict | None = None,
     posture_report: dict | None = None,
 ) -> dict:
-    """Build a structured JSON-serializable report summary + deduplicated findings."""
-    clean_findings = deduplicate_findings(sort_findings(findings))
+    """Build a structured JSON-serializable defensive assessment report."""
+    clean_findings = deduplicate_findings(sort_findings(findings or []))
     severity_counts = {}
     for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
-        count = sum(1 for f in clean_findings if f.get("severity", "INFO") == sev)
+        count = sum(1 for f in clean_findings if str(f.get("severity", "INFO")).upper() == sev)
         if count:
             severity_counts[sev] = count
+
+    defensive_grade = resolve_defensive_grade(
+        clean_findings, security_headers=security_headers, posture_report=posture_report
+    )
+    executive_summary = _build_executive_summary(
+        clean_findings, target, defensive_grade, security_headers=security_headers, posture_report=posture_report
+    )
+    remediation_plan = build_remediation_plan(clean_findings, posture_report=posture_report)
+
+    enriched_findings = []
+    for f in clean_findings:
+        vtype = _finding_type(f)
+        title = _finding_title(f)
+        enriched = dict(f)
+        enriched["owasp_cwe"] = _get_owasp_cwe(vtype, title)
+        enriched["impact"] = _get_impact(vtype, title)
+        enriched["remediation"] = _get_remediation(vtype, title)
+        enriched_findings.append(enriched)
 
     report = {
         "target": target,
         "generated_at": datetime.now().isoformat(),
+        "defensive_grade": defensive_grade,
+        "executive_summary": executive_summary,
         "total_findings": len(clean_findings),
         "severity_counts": severity_counts,
-        "findings": clean_findings,
+        "remediation_plan": remediation_plan,
+        "findings": enriched_findings,
     }
     if session_notes:
         report["session_notes"] = session_notes
@@ -342,6 +724,7 @@ def generate_json_report(
         report["tls"] = posture_report.get("tls", {})
         report["email_posture"] = posture_report.get("email_posture", {})
         report["well_known"] = posture_report.get("well_known", {})
+        report["html_assets"] = posture_report.get("html_assets", {})
     return report
 
 
@@ -354,28 +737,47 @@ def generate_html(
     security_headers: dict | None = None,
     posture_report: dict | None = None,
 ) -> str:
-    """Generate a safe, beautiful HTML bug bounty report. All payloads are HTML-escaped."""
-    findings = deduplicate_findings(sort_findings(findings))
+    """Generate a doctor-ready defensive assessment HTML report. All untrusted values are HTML-escaped."""
+    clean_findings = deduplicate_findings(sort_findings(findings or []))
+    grade_info = resolve_defensive_grade(
+        clean_findings, security_headers=security_headers, posture_report=posture_report
+    )
+    exec_summary = _build_executive_summary(
+        clean_findings, target, grade_info, security_headers=security_headers, posture_report=posture_report
+    )
+    remediation_plan = build_remediation_plan(clean_findings, posture_report=posture_report)
+
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     counts = {}
-    for f in findings:
-        s = f.get("severity", "INFO")
+    for f in clean_findings:
+        s = str(f.get("severity", "INFO")).upper()
         counts[s] = counts.get(s, 0) + 1
 
-    # Build findings HTML — ALL user content is HTML-escaped
+    # Build findings HTML — ALL user/target content is HTML-escaped
     findings_html = ""
-    for i, f in enumerate(findings, 1):
-        sev = f.get("severity", "INFO")
+    if not clean_findings:
+        findings_html = (
+            '<div class="panel"><p class="evidence-text">'
+            "No security findings were detected during this defensive assessment."
+            "</p></div>"
+        )
+    for i, f in enumerate(clean_findings, 1):
+        sev = str(f.get("severity", "INFO")).upper()
         color = SEVERITY_COLORS.get(sev, "#888")
         cvss = f.get("cvss_score", f.get("cvss", "N/A"))
+        raw_type = _finding_type(f)
+        raw_title = _finding_title(f)
 
-        # CRITICAL: escape all content that came from the target/payloads
-        safe_title    = esc(f.get("title", f.get("vuln_type", "Unknown")))
-        safe_url      = esc(f.get("url", ""))
-        safe_param    = esc(f.get("parameter", "N/A"))
-        safe_payload  = esc(f.get("payload", "N/A"))
-        safe_evidence = esc(f.get("evidence", f.get("description", "")))
-        safe_type     = esc(f.get("vuln_type", ""))
+        # CRITICAL: escape all content that came from targets, inputs, or findings
+        safe_title     = esc(raw_title)
+        safe_url       = esc(f.get("url", ""))
+        safe_param     = esc(f.get("parameter", "") or "N/A")
+        safe_vector    = esc(f.get("payload", "") or "Passive / Configuration Check")
+        safe_evidence  = esc(f.get("evidence", f.get("description", "")) or "Verified during defensive audit.")
+        safe_type      = esc(raw_type)
+        safe_owasp_cwe = esc(_get_owasp_cwe(raw_type, raw_title))
+        safe_impact    = esc(_get_impact(raw_type, raw_title))
+        safe_remed     = esc(_get_remediation(raw_type, raw_title))
 
         findings_html += f"""
         <div class="finding-card" id="finding-{i}">
@@ -387,6 +789,7 @@ def generate_html(
             <div class="finding-body">
                 <div class="finding-meta">
                     <div class="meta-item"><label>Type</label><span>{safe_type}</span></div>
+                    <div class="meta-item"><label>OWASP / CWE</label><span>{safe_owasp_cwe}</span></div>
                     <div class="meta-item"><label>CVSS</label><span>{esc(str(cvss))}</span></div>
                     <div class="meta-item"><label>Parameter</label><code>{safe_param}</code></div>
                 </div>
@@ -395,21 +798,21 @@ def generate_html(
                     <div class="code-block url-block">{safe_url}</div>
                 </div>
                 <div class="finding-section">
-                    <label>Payload Used (escaped — safe to view)</label>
-                    <div class="code-block payload-block">{safe_payload}</div>
+                    <label>Verification Vector / Audit Detail (escaped &mdash; safe to view)</label>
+                    <div class="code-block vector-block">{safe_vector}</div>
                 </div>
                 <div class="finding-section">
-                    <label>Evidence</label>
+                    <label>Evidence / Observation</label>
                     <p class="evidence-text">{safe_evidence}</p>
                 </div>
                 <div class="finding-grid-2">
                     <div class="finding-section">
                         <label>Impact</label>
-                        <p>{esc(_get_impact(f.get("vuln_type", "")))}</p>
+                        <p>{safe_impact}</p>
                     </div>
                     <div class="finding-section">
                         <label>Remediation</label>
-                        <p>{esc(_get_remediation(f.get("vuln_type", "")))}</p>
+                        <p>{safe_remed}</p>
                     </div>
                 </div>
             </div>
@@ -417,7 +820,7 @@ def generate_html(
 
     # Summary bars
     summary_html = ""
-    total = len(findings) or 1
+    total = len(clean_findings) or 1
     for sev, color in SEVERITY_COLORS.items():
         count = counts.get(sev, 0)
         if count:
@@ -430,12 +833,62 @@ def generate_html(
                 </div>
                 <span class="sev-count" style="color:{color}">{count}</span>
             </div>"""
+    if not summary_html:
+        summary_html = '<p class="muted-note">No findings recorded across severity tiers.</p>'
 
     stat_cards = "".join(
         f'<div class="stat-card"><div class="stat-num" style="color:{SEVERITY_COLORS.get(s,"#888")}">'
         f'{counts.get(s,0)}</div><div class="stat-label">{s}</div></div>'
         for s in ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
     )
+
+    grade_letter = esc(grade_info["grade"])
+    grade_score = esc(str(grade_info["score"]))
+    grade_label = esc(grade_info["rating_label"])
+    grade_summary = esc(grade_info["summary"])
+    grade_color = GRADE_COLORS.get(grade_info["grade"], "#3B82F6")
+
+    grade_banner = f"""
+<div class="grade-banner" style="border-left:4px solid {grade_color}">
+  <div class="grade-badge" style="background:{grade_color}">{grade_letter}</div>
+  <div class="grade-details">
+    <div class="grade-headline">Overall Defensive Grade: {grade_letter} ({grade_score}/100) &mdash; {grade_label}</div>
+    <p class="evidence-text">{grade_summary}</p>
+  </div>
+</div>"""
+
+    exec_panel = f"""
+<div class="panel">
+  <div class="panel-title">Executive Summary</div>
+  <p class="exec-text">{esc(exec_summary)}</p>
+</div>"""
+
+    rem_rows = ""
+    for item in remediation_plan:
+        prio = item["priority"]
+        prio_cls = (
+            "prio-immediate" if prio == "Immediate"
+            else ("prio-short" if prio == "Short-Term" else "prio-hardening")
+        )
+        sev_col = SEVERITY_COLORS.get(item["severity"], "#64748B")
+        rem_rows += f"""
+        <div class="rem-item">
+          <div class="rem-head">
+            <span class="prio-badge {prio_cls}">{esc(prio)}</span>
+            <span class="severity-badge" style="background:{sev_col}">{esc(item['severity'])}</span>
+            <span class="rem-title">{esc(item['title'])}</span>
+            <span class="rem-cwe">{esc(item['owasp_cwe'])}</span>
+          </div>
+          <p class="rem-action">{esc(item['action'])}</p>
+        </div>"""
+    if not rem_rows:
+        rem_rows = '<p class="muted-note">No corrective actions required at this time.</p>'
+
+    remediation_panel = f"""
+<div class="panel">
+  <div class="panel-title">Prioritized Remediation Plan</div>
+  {rem_rows}
+</div>"""
 
     sec_header_panel = ""
     if security_headers:
@@ -464,7 +917,7 @@ def generate_html(
     if session_notes:
         notes_panel = f"""
 <div class="panel">
-  <div class="panel-title">Session Notes</div>
+  <div class="panel-title">Assessment Notes</div>
   <p class="evidence-text">{esc(session_notes)}</p>
 </div>"""
 
@@ -494,38 +947,56 @@ def generate_html(
   </div>
 </div>"""
 
+    toc_html = "".join(
+        f'<a href="#finding-{i+1}">{esc(_finding_type(f) or "Finding")} #{i+1}</a>'
+        for i, f in enumerate(clean_findings[:30])
+    ) or '<span class="muted-note">No findings to index</span>'
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Bug Bounty Report — {esc(target)}</title>
+<title>Defensive Security Assessment Report — {esc(target)}</title>
 <!-- Content Security Policy: blocks any injected scripts -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'none'; style-src 'unsafe-inline'; font-src https://fonts.googleapis.com https://fonts.gstatic.com;">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <style>
   :root {{
-    --bg:#080B10; --surface:#0E1117; --surface2:#131920;
-    --border:#1E2A38; --text:#F1F5F9; --muted:#64748B;
+    --bg:#0f172a; --surface:#1e293b; --surface2:#162032;
+    --border:#2d3b4e; --text:#e2e8f0; --muted:#94a3b8;
     --accent:#3B82F6; --green:#10B981; --red:#EF4444;
     --orange:#F97316; --yellow:#EAB308;
   }}
   *{{margin:0;padding:0;box-sizing:border-box}}
-  body{{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);padding:2rem;min-height:100vh}}
+  body{{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);padding:2rem;min-height:100vh;line-height:1.55}}
   a{{color:var(--accent)}}
 
   .report-header{{
-    background:linear-gradient(135deg,#0E1117,#080B10);
+    background:linear-gradient(135deg,#1e293b,#0f172a);
     border:1px solid var(--border);border-radius:16px;
     padding:2rem;margin-bottom:1.5rem;position:relative;overflow:hidden;
   }}
   .report-header::before{{
     content:'';position:absolute;top:0;left:0;right:0;height:3px;
-    background:linear-gradient(90deg,#EF4444,#F97316,#EAB308,#3B82F6);
+    background:linear-gradient(90deg,#10B981,#3B82F6,#EAB308,#EF4444);
   }}
   .report-header h1{{font-size:1.8rem;margin-bottom:.5rem}}
   .report-meta{{color:var(--muted);font-size:.9rem;margin-top:.5rem}}
   .report-meta span{{margin-right:1.5rem}}
+
+  .grade-banner{{
+    display:flex;align-items:center;gap:1.25rem;
+    background:var(--surface);border:1px solid var(--border);border-radius:12px;
+    padding:1.25rem 1.5rem;margin-bottom:1.5rem;
+  }}
+  .grade-badge{{
+    min-width:64px;height:64px;border-radius:12px;
+    display:flex;align-items:center;justify-content:center;
+    font-size:1.8rem;font-weight:800;color:#fff;flex-shrink:0;
+  }}
+  .grade-headline{{font-size:1.05rem;font-weight:700;margin-bottom:.3rem}}
+  .exec-text{{color:var(--text);line-height:1.65}}
 
   .stats-grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:1rem;margin-bottom:1.5rem}}
   .stat-card{{background:var(--surface);border:1px solid var(--border);border-radius:12px;
@@ -537,6 +1008,18 @@ def generate_html(
     padding:1.5rem;margin-bottom:1.5rem}}
   .panel-title{{font-size:.85rem;font-weight:700;color:var(--muted);
     text-transform:uppercase;letter-spacing:.1em;margin-bottom:1rem}}
+
+  .rem-item{{padding:.85rem 1rem;border:1px solid var(--border);border-radius:8px;
+    background:var(--surface2);margin-bottom:.75rem}}
+  .rem-item:last-child{{margin-bottom:0}}
+  .rem-head{{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;margin-bottom:.4rem}}
+  .rem-title{{font-weight:600;font-size:.95rem;flex:1}}
+  .rem-cwe{{font-family:'JetBrains Mono',monospace;font-size:.75rem;color:var(--muted)}}
+  .rem-action{{color:var(--text);font-size:.9rem;line-height:1.55}}
+  .prio-badge{{padding:.2rem .6rem;border-radius:6px;font-size:.72rem;font-weight:700;text-transform:uppercase}}
+  .prio-immediate{{background:rgba(239,68,68,.18);color:#fca5a5;border:1px solid rgba(239,68,68,.4)}}
+  .prio-short{{background:rgba(234,179,8,.18);color:#fde047;border:1px solid rgba(234,179,8,.4)}}
+  .prio-hardening{{background:rgba(59,130,246,.18);color:#93c5fd;border:1px solid rgba(59,130,246,.4)}}
 
   .sev-row{{display:flex;align-items:center;gap:1rem;margin-bottom:.6rem}}
   .sev-label{{font-size:.8rem;font-weight:600;color:var(--muted);width:80px}}
@@ -555,10 +1038,10 @@ def generate_html(
   .severity-badge{{padding:.25rem .8rem;border-radius:20px;
     font-size:.75rem;font-weight:700;color:#fff}}
   .finding-body{{padding:1.5rem}}
-  .finding-meta{{display:grid;grid-template-columns:repeat(3,1fr);gap:1rem;margin-bottom:1.2rem}}
+  .finding-meta{{display:grid;grid-template-columns:repeat(4,1fr);gap:1rem;margin-bottom:1.2rem}}
   .meta-item label{{font-size:.75rem;color:var(--muted);display:block;
     text-transform:uppercase;letter-spacing:.05em;margin-bottom:.3rem}}
-  .meta-item span,.meta-item code{{font-weight:600;font-family:'JetBrains Mono',monospace;font-size:.85rem}}
+  .meta-item span,.meta-item code{{font-weight:600;font-family:'JetBrains Mono',monospace;font-size:.82rem;word-break:break-word}}
   .finding-section{{margin-bottom:1.2rem}}
   .finding-section>label{{font-size:.75rem;font-weight:700;color:var(--muted);
     display:block;text-transform:uppercase;letter-spacing:.05em;margin-bottom:.5rem}}
@@ -570,11 +1053,10 @@ def generate_html(
     background:var(--surface2);border:1px solid var(--border);
     border-radius:8px;padding:.8rem 1rem;
     word-break:break-all;white-space:pre-wrap;
-    /* IMPORTANT: user-select all for easy copying */
     user-select:all;
   }}
   .url-block{{color:#60a5fa}}
-  .payload-block{{color:#fca5a5}}  /* red-ish but safe — it's just text */
+  .vector-block{{color:#cbd5e1}}
   .evidence-text{{color:var(--muted);line-height:1.6}}
 
   .toc{{display:flex;flex-wrap:wrap;gap:.5rem;margin-bottom:1rem}}
@@ -595,22 +1077,41 @@ def generate_html(
     padding-top:1rem;border-top:1px solid var(--border)}}
 
   @media(max-width:768px){{
-    .stats-grid{{grid-template-columns:repeat(2,1fr)}}
-    .finding-meta,.finding-grid-2{{grid-template-columns:1fr}}
+    .stats-grid,.finding-meta{{grid-template-columns:repeat(2,1fr)}}
+    .finding-grid-2{{grid-template-columns:1fr}}
+    .grade-banner{{flex-direction:column;align-items:flex-start}}
+  }}
+
+  @media print {{
+    body{{background:#ffffff;color:#0f172a;padding:0.5in;font-size:11pt}}
+    .report-header,.grade-banner,.stat-card,.panel,.finding-card,.rem-item,.code-block,.finding-header{{
+      background:#ffffff !important;color:#0f172a !important;border-color:#cbd5e1 !important;
+      box-shadow:none !important;
+    }}
+    .panel,.finding-card,.grade-banner,.rem-item{{break-inside:avoid;page-break-inside:avoid}}
+    .evidence-text,.report-meta,.panel-title,.meta-item label,.finding-section>label,.rem-cwe,footer{{color:#475569 !important}}
+    .url-block,.vector-block{{color:#0f172a !important}}
+    .severity-badge,.grade-badge,.prio-badge,.hdr-badge{{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+    .prio-immediate{{color:#991b1b !important;background:#fee2e2 !important}}
+    .prio-short{{color:#854d0e !important;background:#fef9c3 !important}}
+    .prio-hardening{{color:#1e40af !important;background:#dbeafe !important}}
+    .toc{{display:none}}
   }}
 </style>
 </head>
 <body>
 
 <div class="report-header">
-  <h1>Bug Bounty Report</h1>
+  <h1>Defensive Security Assessment Report</h1>
   <div class="report-meta">
     <span>Target: <strong>{esc(target)}</strong></span>
     <span>{now}</span>
-    <span>{len(findings)} Finding{'s' if len(findings)!=1 else ''} (deduplicated)</span>
+    <span>{len(clean_findings)} Finding{'s' if len(clean_findings)!=1 else ''} (deduplicated)</span>
   </div>
 </div>
 
+{grade_banner}
+{exec_panel}
 <div class="stats-grid">{stat_cards}</div>
 {posture_panel}
 {sec_header_panel}
@@ -619,20 +1120,21 @@ def generate_html(
   <div class="panel-title">Severity Distribution</div>
   {summary_html}
 </div>
+{remediation_panel}
 
 <div class="panel">
   <div class="panel-title">Quick Navigation</div>
   <div class="toc">
-    {''.join(f'<a href="#finding-{i+1}">{esc(f.get("vuln_type","?"))} #{i+1}</a>' for i,f in enumerate(findings[:30]))}
+    {toc_html}
   </div>
 </div>
 
-<div class="panel-title" style="margin-bottom:.8rem">Findings</div>
+<div class="panel-title" style="margin-bottom:.8rem">Detailed Findings</div>
 {findings_html}
 
 <footer>
-  Generated by BugHunter AI &mdash; For authorized security research only.<br>
-  All payload content is HTML-escaped and safe to view. A Content Security Policy blocks script execution.
+  Generated by BugHunter AI v2.0 &mdash; Defensive Security Auditing Workstation (For authorized internal assessments only).<br>
+  All verification content is HTML-escaped and safe to view. A strict Content Security Policy (script-src 'none') blocks script execution.
 </footer>
 
 </body>
@@ -663,7 +1165,7 @@ def export_report(
     json_path = os.path.join(output_dir, f"report_{slug}_{ts}.json")
 
     with open(md_path, "w", encoding="utf-8") as f:
-        f.write(generate_markdown(findings, target, session_notes))
+        f.write(generate_markdown(findings, target, session_notes, security_headers=security_headers, posture_report=posture_report))
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(generate_html(findings, target, session_notes, security_headers=security_headers, posture_report=posture_report))
     with open(json_path, "w", encoding="utf-8") as f:
@@ -678,7 +1180,7 @@ def export_report(
     paths["html"] = html_path
     paths["json"] = json_path
 
-    # Generate platform-specific reports for top 10 findings
+    # Generate platform-specific templates for top 10 findings
     top_findings = deduplicate_findings(sort_findings(findings))[:10]
 
     for platform, gen_fn in [("hackerone", generate_hackerone),
@@ -687,7 +1189,7 @@ def export_report(
         platform_dir = os.path.join(output_dir, platform)
         os.makedirs(platform_dir, exist_ok=True)
         for i, f in enumerate(top_findings, 1):
-            p_path = os.path.join(platform_dir, f"finding_{i:02d}_{f.get('severity','').lower()}.md")
+            p_path = os.path.join(platform_dir, f"finding_{i:02d}_{str(f.get('severity','')).lower()}.md")
             with open(p_path, "w", encoding="utf-8") as file:
                 file.write(gen_fn(f, target))
         paths[platform] = platform_dir
@@ -697,76 +1199,210 @@ def export_report(
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
-def _get_vrt_category(vuln_type: str) -> str:
+def _get_vrt_category(vuln_type: str, title: str = "") -> str:
     categories = {
         "SQL Injection": "Server-Side Injection > SQL Injection",
         "Blind SQL Injection (Time-Based)": "Server-Side Injection > SQL Injection > Blind",
         "Cross-Site Scripting (XSS)": "Cross-Site Scripting (XSS) > Reflected",
+        "Unencoded Input Reflection": "Cross-Site Scripting (XSS) > Unencoded Input Reflection",
         "Server-Side Request Forgery (SSRF)": "Server-Side Request Forgery",
         "Local File Inclusion (LFI)": "Sensitive Data Exposure > File Disclosure",
+        "Sensitive File Exposure": "Sensitive Data Exposure > Exposed Configuration / Metadata",
         "Open Redirect": "Unvalidated Redirects and Forwards > Open Redirect",
+        "Unvalidated Redirect": "Unvalidated Redirects and Forwards > Open Redirect",
         "Server-Side Template Injection (SSTI)": "Server-Side Injection > Server-Side Template Injection",
         "Missing Security Headers": "Misconfiguration > Application Misconfiguration",
         "CORS Misconfiguration": "Misconfiguration > Cross-Origin Resource Sharing (CORS)",
         "Insecure Cookie": "Broken Authentication > Insecure Cookie Handling",
+        "Restricted Admin Interface": "Broken Access Control > Exposed Administrative Interface",
+        "Forbidden Admin Panel": "Broken Access Control > Exposed Administrative Interface",
+        "Insecure HTTP Method (TRACE)": "Misconfiguration > Insecure HTTP Method",
+        "Verbose Error / Stack Trace Disclosure": "Sensitive Data Exposure > Detailed Error Messages / Stack Trace",
+        "Directory Listing Enabled": "Misconfiguration > Directory Listing Enabled",
+        "Missing Cache-Control on Sensitive Endpoint": "Misconfiguration > Missing Cache-Control",
+        "Outdated Server Software Header": "Misconfiguration > Outdated Software Version Disclosure",
+        "Known CVE": "Using Components with Known Vulnerabilities",
+        "Exposed Secrets on GitHub": "Sensitive Data Exposure > Credential Disclosure",
+        "Security Posture": "Misconfiguration > Defensive Security Posture",
+        "Threat Intelligence": "External Threat Intelligence > Reputation Signal",
     }
-    return categories.get(vuln_type, "Other")
+    if vuln_type in categories:
+        return categories[vuln_type]
+    t = f"{vuln_type} {title}".lower()
+    if "tls" in t or "ssl" in t or "certificate" in t:
+        return "Misconfiguration > SSL/TLS Configuration"
+    if "csp" in t or "hsts" in t or "header" in t:
+        return "Misconfiguration > Security Headers"
+    if "spf" in t or "dmarc" in t or "caa" in t:
+        return "Misconfiguration > DNS / Email Authentication"
+    return "Other"
 
 
 def _get_attacker_action(vuln_type: str) -> str:
     actions = {
-        "SQL Injection": "read, modify, or delete all data in the database",
-        "Blind SQL Injection (Time-Based)": "enumerate the database through time-based inference",
-        "Cross-Site Scripting (XSS)": "execute arbitrary JavaScript in a victim's browser and steal session tokens",
-        "Server-Side Request Forgery (SSRF)": "make the server perform requests to internal infrastructure",
-        "Local File Inclusion (LFI)": "read arbitrary files from the server filesystem",
-        "Open Redirect": "redirect users to a phishing site from a trusted domain",
-        "CORS Misconfiguration": "read sensitive cross-origin responses from authenticated user sessions",
-        "Server-Side Template Injection (SSTI)": "execute arbitrary code on the server",
+        "SQL Injection": "read, modify, or delete database records",
+        "Blind SQL Injection (Time-Based)": "infer database contents through response timing",
+        "Cross-Site Scripting (XSS)": "execute unauthorized scripts in a user's browser",
+        "Unencoded Input Reflection": "inject unescaped markup into rendered HTML responses",
+        "Server-Side Request Forgery (SSRF)": "cause the server to make unintended internal requests",
+        "Local File Inclusion (LFI)": "read unauthorized files from the server filesystem",
+        "Sensitive File Exposure": "retrieve exposed configuration or metadata files",
+        "Open Redirect": "redirect users from a trusted domain to an external destination",
+        "Unvalidated Redirect": "redirect users from a trusted domain to an untrusted URL",
+        "CORS Misconfiguration": "read sensitive cross-origin responses from authenticated sessions",
+        "Server-Side Template Injection (SSTI)": "execute unauthorized expressions on the server",
+        "Insecure HTTP Method (TRACE)": "echo diagnostic HTTP request headers via TRACE",
+        "Verbose Error / Stack Trace Disclosure": "gather internal stack traces and implementation details",
+        "Directory Listing Enabled": "enumerate files and directories exposed by the web server",
     }
-    return actions.get(vuln_type, "compromise the application")
+    return actions.get(vuln_type, "compromise the security posture of the application")
 
 
-def _get_impact(vuln_type: str) -> str:
+def _get_impact(vuln_type: str, title: str = "") -> str:
     impacts = {
-        "SQL Injection": "Attackers can read, modify, or delete all database contents, extract credentials and PII, and potentially achieve full database compromise and authentication bypass.",
-        "Blind SQL Injection (Time-Based)": "Full database enumeration is possible through time-delay inference, despite no visible error output.",
-        "Cross-Site Scripting (XSS)": "Attackers can steal session cookies, perform actions as the victim, redirect to malicious sites, deface pages, or deliver malware.",
-        "Server-Side Request Forgery (SSRF)": "Attackers can access internal services, cloud metadata endpoints (stealing IAM credentials), and pivot to internal infrastructure.",
-        "Local File Inclusion (LFI)": "Attackers can read sensitive server files including configuration files, source code, and private keys.",
-        "Open Redirect": "Enables phishing by redirecting users from a trusted domain to a malicious site. Can chain with SSRF.",
-        "Server-Side Template Injection (SSTI)": "In many template engines, SSTI leads directly to Remote Code Execution (RCE) on the server.",
-        "Missing Security Headers": "Absence of security headers exposes users to clickjacking, XSS, and MIME sniffing attacks.",
+        "SQL Injection": "Improper SQL query construction can permit unauthorized database read, modification, or deletion and compromise credential or PII confidentiality.",
+        "Blind SQL Injection (Time-Based)": "Database contents may be inferred without visible error output if timing-sensitive query behavior is reachable.",
+        "Cross-Site Scripting (XSS)": "Unescaped script execution in user browsers can compromise session tokens, perform unauthorized actions, or alter page content.",
+        "Unencoded Input Reflection": "User-controlled input containing angle brackets is reflected unencoded in HTML output, indicating weak output encoding that can enable Cross-Site Scripting (XSS).",
+        "Server-Side Request Forgery (SSRF)": "Unvalidated server-side outbound requests can expose internal services or metadata endpoints.",
+        "Local File Inclusion (LFI)": "Unvalidated file path handling can expose sensitive server configuration files, source code, or keys.",
+        "Sensitive File Exposure": "Externally accessible configuration files, repository metadata, or API specifications may leak credentials, internal routes, or architecture details.",
+        "Open Redirect": "Unvalidated redirect parameters allow attackers to send users from a trusted domain to external phishing or malicious destinations.",
+        "Unvalidated Redirect": "Unvalidated redirect parameters allow trusted domain URLs to forward users to external destinations, facilitating phishing.",
+        "Server-Side Template Injection (SSTI)": "Unescaped template evaluation can lead to unauthorized code execution on the server.",
+        "Missing Security Headers": "Absence of standard browser security headers increases exposure to clickjacking, MIME sniffing, protocol downgrade, and script injection.",
         "CORS Misconfiguration": "Permissive cross-origin policies can allow untrusted origins to read sensitive authenticated API responses.",
-        "Insecure Cookie": "Session cookies without proper flags can be stolen via XSS or network interception.",
-        "Known CVE": "A publicly disclosed vulnerability exists for detected software version. Exploit code may be publicly available.",
-        "Exposed Secrets on GitHub": "Credentials, API keys, or tokens referencing this domain may be publicly accessible on GitHub.",
-        "Forbidden Admin Panel": "An administrative interface was detected. If access controls are misconfigured, attackers may gain unauthorized admin access.",
+        "Insecure Cookie": "Cookies lacking Secure, HttpOnly, or SameSite attributes risk interception over unencrypted channels or client-side script access.",
+        "Known CVE": "A publicly disclosed vulnerability affects the detected software component, increasing risk if vendor patches have not been applied.",
+        "Exposed Secrets on GitHub": "Credentials, API keys, or tokens referencing this domain may be publicly exposed in source repositories.",
+        "Restricted Admin Interface": "An administrative portal is discoverable on the external perimeter (403 Forbidden); if network or auth controls drift, privileged access could be exposed.",
+        "Forbidden Admin Panel": "An administrative interface is externally discoverable; ensure access controls, MFA, and network allowlisting remain strictly enforced.",
+        "Insecure HTTP Method (TRACE)": "HTTP TRACE/TRACK echoes incoming requests back to clients, increasing exposure to Cross-Site Tracing and header disclosure.",
+        "Verbose Error / Stack Trace Disclosure": "Detailed error messages or stack traces reveal internal file paths, framework versions, and query structure to external observers.",
+        "Directory Listing Enabled": "Automatic directory indexing exposes internal file structures, backup files, and unpublished assets to visitors.",
+        "Missing Cache-Control on Sensitive Endpoint": "Authentication or account responses without Cache-Control: no-store may be retained in browser or proxy caches.",
+        "Outdated Server Software Header": "Server banners advertise an outdated or End-of-Life runtime version, increasing exposure to known public vulnerabilities.",
     }
-    return impacts.get(vuln_type, "This vulnerability could compromise the confidentiality, integrity, or availability of the application.")
+    if vuln_type in impacts:
+        return impacts[vuln_type]
+
+    t = f"{vuln_type} {title}".lower()
+    if "virustotal" in t:
+        return "VirusTotal threat-intelligence engines flagged this domain or associated indicators as suspicious or malicious, which may affect user trust and indicate compromise or abuse."
+    if "abuseipdb" in t:
+        return "The hosting IP address carries prior abuse reports in AbuseIPDB, indicating potential historical compromise, spam, or inherited reputation risk."
+    if "greynoise" in t:
+        return "GreyNoise observed internet-wide scanning or malicious noise from the associated IP address, suggesting potential host compromise or shared-IP abuse."
+    if "threat intelligence" in t:
+        return "External threat-intelligence feeds flagged reputation or abuse signals associated with this domain or hosting IP."
+
+    if "mixed content" in t:
+        return "Loading subresources over unencrypted HTTP inside an HTTPS page exposes assets to tampering and eavesdropping, weakening transport integrity."
+    if "insecure form" in t:
+        return "Submitting form data over plain HTTP exposes credentials or sensitive user input to network interception."
+    if "sri" in t or "subresource integrity" in t:
+        return "External scripts or stylesheets loaded without Subresource Integrity (SRI) hashes expose users to supply-chain tampering if the third-party CDN is compromised."
+    if "outdated" in t:
+        return "Outdated frontend libraries contain known security flaws (such as DOM XSS or prototype pollution) that remain unpatched."
+    if "tabnabbing" in t or "noopener" in t:
+        return "External target='_blank' links without rel='noopener noreferrer' allow opened pages to access window.opener."
+    if "hsts" in t:
+        return "Missing or weak Strict-Transport-Security (HSTS) allows protocol downgrade attacks and unencrypted initial connections."
+    if "csp" in t:
+        return "Missing or permissive Content-Security-Policy (CSP) directives weaken browser-level defenses against XSS and unauthorized script execution."
+    if "cookie" in t:
+        return "Missing Secure, HttpOnly, or SameSite cookie flags increase risk of session token theft or CSRF."
+    if "spf" in t or "dmarc" in t:
+        return "Incomplete SPF or DMARC DNS records allow unauthorized senders to spoof organizational email domains in phishing campaigns."
+    if "caa" in t:
+        return "Without DNS CAA records, any public Certificate Authority could issue certificates for the domain if domain validation is bypassed."
+    if "tls" in t or "ssl" in t or "certificate" in t or "cipher" in t or "https redirect" in t:
+        return "Weak TLS protocols, invalid/expiring certificates, weak ciphers, or missing HTTPS redirects undermine encryption confidentiality and trust."
+    if "security.txt" in t:
+        return "Missing /.well-known/security.txt makes it harder for researchers or partners to locate an official security contact."
+    if "technology header" in t or "server" in t:
+        return "Verbose Server or X-Powered-By headers disclose exact runtime versions, aiding reconnaissance."
+    if "security posture" in t or "header" in t:
+        return "Defensive posture gaps reduce defense-in-depth protections against common browser, transport, and configuration risks."
+    return "This finding weakens application confidentiality, integrity, or defensive defense-in-depth controls."
 
 
-def _get_remediation(vuln_type: str) -> str:
+def _get_remediation(vuln_type: str, title: str = "") -> str:
     remediations = {
-        "SQL Injection": "Use parameterized queries / prepared statements. Never concatenate user input into SQL. Apply input validation and use an ORM.",
-        "Blind SQL Injection (Time-Based)": "Same as SQL Injection — implement parameterized queries immediately.",
-        "Cross-Site Scripting (XSS)": "Encode all output with context-aware escaping. Implement a strict Content Security Policy (CSP). Validate and sanitize all user inputs.",
-        "Server-Side Request Forgery (SSRF)": "Validate/whitelist allowed URLs and IPs. Block requests to private IP ranges. Use a network-level firewall to restrict outbound connections.",
-        "Local File Inclusion (LFI)": "Never pass user input to file system functions. Use a whitelist of allowed paths. Disable PHP allow_url_include.",
-        "Open Redirect": "Avoid user-supplied URLs for redirects. Use a whitelist of allowed destinations or signed redirect tokens.",
-        "Server-Side Template Injection (SSTI)": "Never pass user input to template rendering functions. Use sandboxed templates. Prefer logic-less templating engines.",
-        "Missing Security Headers": "Add: X-Frame-Options, X-Content-Type-Options, Strict-Transport-Security, Content-Security-Policy, Referrer-Policy.",
-        "CORS Misconfiguration": "Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins and avoid combining wildcard or null origins with Access-Control-Allow-Credentials: true.",
-        "Insecure Cookie": "Set Secure, HttpOnly, and SameSite=Strict flags on all session cookies.",
-        "Known CVE": "Update the affected software to the latest patched version immediately. Check vendor security advisories.",
-        "Exposed Secrets on GitHub": "Rotate all exposed credentials immediately. Add a .gitignore and secret scanning to your CI/CD pipeline.",
-        "Forbidden Admin Panel": "Ensure admin interfaces require strong authentication, are not publicly accessible, and are protected by IP allowlisting.",
+        "SQL Injection": "Use parameterized queries / prepared statements for all database access. Never concatenate user input into SQL statements.",
+        "Blind SQL Injection (Time-Based)": "Replace dynamic SQL construction with parameterized queries / prepared statements and strict input type validation.",
+        "Cross-Site Scripting (XSS)": "Apply context-aware output encoding on all rendered data, validate input, and enforce a strict Content Security Policy (CSP).",
+        "Unencoded Input Reflection": "Apply context-aware HTML output encoding (escaping <, >, &, \", ') before rendering user input in HTML, and enforce a strict CSP.",
+        "Server-Side Request Forgery (SSRF)": "Validate destination URLs against an explicit allowlist, block private/loopback/link-local IP ranges, and restrict outbound egress.",
+        "Local File Inclusion (LFI)": "Avoid passing user input into filesystem paths; use fixed identifiers mapped to an explicit allowlist of safe files.",
+        "Sensitive File Exposure": "Remove exposed configuration/metadata files (such as .env or .git) from the web root, block dotfile and internal status access in the web server, and rotate any exposed credentials.",
+        "Open Redirect": "Validate redirect targets against relative paths or an explicit allowlist of trusted destinations rather than accepting arbitrary URLs.",
+        "Unvalidated Redirect": "Restrict redirect parameters to relative paths or a server-side allowlist of approved destinations, or use opaque redirect tokens.",
+        "Server-Side Template Injection (SSTI)": "Never pass untrusted user input directly into template strings; pass data strictly as template context variables.",
+        "Missing Security Headers": "Configure Strict-Transport-Security, Content-Security-Policy, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, and Permissions-Policy.",
+        "CORS Misconfiguration": "Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins and never combine wildcard or null origins with Access-Control-Allow-Credentials: true.",
+        "Insecure Cookie": "Set Secure, HttpOnly, and SameSite=Lax/Strict flags on all session and sensitive cookies.",
+        "Known CVE": "Upgrade the affected software component to the latest vendor-patched release and review applicable security advisories.",
+        "Exposed Secrets on GitHub": "Revoke and rotate any exposed credentials immediately, purge secrets from repository history, and enable CI secret scanning.",
+        "Restricted Admin Interface": "Verify strong authentication, MFA, and network-level IP allowlisting or VPN/Zero-Trust access controls protect all administrative portals.",
+        "Forbidden Admin Panel": "Ensure administrative interfaces enforce MFA, strict authorization, and network-level IP allowlisting or VPN isolation.",
+        "Insecure HTTP Method (TRACE)": "Disable HTTP TRACE and TRACK methods in web server and reverse proxy configurations (e.g., TraceEnable off in Apache).",
+        "Verbose Error / Stack Trace Disclosure": "Disable debug/stack-trace output in production responses, return generic error pages, and route detailed diagnostics only to secure server logs.",
+        "Directory Listing Enabled": "Disable automatic directory indexing in web server configuration (Options -Indexes in Apache; autoindex off in Nginx).",
+        "Missing Cache-Control on Sensitive Endpoint": "Add Cache-Control: no-store, no-cache, must-revalidate and Pragma: no-cache headers on all authentication and account responses.",
+        "Outdated Server Software Header": "Upgrade the web server and runtime to actively supported versions and suppress detailed Server / X-Powered-By version headers.",
     }
-    remediations["Security Posture"] = (
-        "Harden TLS (1.2+/1.3), enforce strict security headers (HSTS, CSP, XFO, XCTO), "
-        "add SRI integrity hashes on external scripts, and configure SPF/DMARC DNS policies."
-    )
-    return remediations.get(vuln_type, "Apply input validation, follow the principle of least privilege, and consult OWASP guidelines for this vulnerability class.")
+    if vuln_type in remediations:
+        return remediations[vuln_type]
+
+    t = f"{vuln_type} {title}".lower()
+    if "virustotal" in t:
+        return "Inspect hosted web content, DNS records, and outbound scripts for unauthorized changes; submit a clean-reassessment request to VirusTotal once verified."
+    if "abuseipdb" in t:
+        return "Audit host integrity, firewall egress logs, and mail/proxy services for abuse; request IP reputation cleanup or migrate to a clean dedicated IP if inherited."
+    if "greynoise" in t:
+        return "Review host access logs, running processes, and outbound firewall policies for unauthorized scanning activity and verify dedicated IP ownership."
+    if "threat intelligence" in t:
+        return "Verify server and DNS integrity against compromise indicators, audit outbound connections, and address any inherited IP reputation issues."
+
+    if "mixed content" in t:
+        return "Update all embedded script, stylesheet, iframe, and image URLs to HTTPS so no plain HTTP subresources load on HTTPS pages."
+    if "insecure form" in t:
+        return "Update all HTML <form> action attributes to submit strictly over HTTPS."
+    if "sri" in t or "subresource integrity" in t:
+        return "Add integrity=\"sha384-...\" (SRI) and crossorigin=\"anonymous\" attributes to all external third-party <script> and <link> elements."
+    if "outdated" in t:
+        return "Upgrade outdated frontend libraries (e.g., jQuery, Bootstrap, AngularJS, Lodash, Moment.js, Axios) to actively maintained, patched versions."
+    if "tabnabbing" in t or "noopener" in t:
+        return "Add rel=\"noopener noreferrer\" to all external links using target=\"_blank\"."
+    if "hsts" in t:
+        return "Configure Strict-Transport-Security: max-age=31536000; includeSubDomains on all HTTPS responses."
+    if "csp" in t:
+        return "Enforce a strict Content-Security-Policy defining default-src 'self', object-src 'none', and base-uri 'self', avoiding 'unsafe-inline', 'unsafe-eval', and wildcard '*' sources."
+    if "cookie" in t:
+        return "Set Secure, HttpOnly, and SameSite=Lax (or SameSite=Strict) on cookies, and ensure SameSite=None always includes Secure."
+    if "spf" in t:
+        return "Publish a single valid v=spf1 DNS TXT record ending with -all (or ~all during rollout) and remove duplicate or permissive (+all/?all) SPF records."
+    if "dmarc" in t:
+        return "Publish a _dmarc DNS TXT record with v=DMARC1; p=quarantine (or p=reject) and a valid rua= reporting address."
+    if "caa" in t:
+        return "Add DNS CAA records restricting certificate issuance exclusively to your authorized Certificate Authority."
+    if "https redirect" in t:
+        return "Configure port 80 (HTTP) to return a permanent 301/308 redirect to the equivalent https:// URL."
+    if "tls" in t or "ssl" in t or "certificate" in t or "cipher" in t:
+        return "Renew/install a valid CA-signed TLS certificate, disable TLS 1.0/1.1 and weak ciphers (RC4/3DES/DES/MD5), and enforce TLS 1.2+ / TLS 1.3."
+    if "security.txt" in t:
+        return "Publish /.well-known/security.txt with an authorized security contact and expiration date per RFC 9116."
+    if "technology header" in t or "server" in t:
+        return "Minimize or strip Server, X-Powered-By, and X-AspNet-Version headers at the web server or reverse proxy."
+    if "header" in t:
+        return "Configure the missing HTTP security response headers (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, COOP/CORP)."
+    if "security posture" in t:
+        return (
+            "Harden TLS (1.2+/1.3 with valid certificates), enforce strict security headers (HSTS, CSP, XFO, XCTO), "
+            "add SRI hashes on external scripts, and configure SPF/DMARC/CAA DNS policies."
+        )
+    return "Apply strict input validation, principle of least privilege, and OWASP hardening guidance for this control."
 
 
 def _get_owasp_cwe(vuln_type: str, title: str = "") -> str:
@@ -774,7 +1410,7 @@ def _get_owasp_cwe(vuln_type: str, title: str = "") -> str:
     t = f"{vuln_type} {title}".lower()
     if "sql" in t:
         return "A03:2021 Injection | CWE-89"
-    if "xss" in t or "cross-site scripting" in t:
+    if "xss" in t or "cross-site scripting" in t or "unencoded input reflection" in t or "input reflection" in t:
         return "A03:2021 Injection | CWE-79"
     if "ssti" in t or "template" in t:
         return "A03:2021 Injection | CWE-1336"
@@ -782,22 +1418,42 @@ def _get_owasp_cwe(vuln_type: str, title: str = "") -> str:
         return "A10:2021 SSRF | CWE-918"
     if "lfi" in t or "file inclusion" in t:
         return "A01:2021 Broken Access Control | CWE-22"
-    if "redirect" in t:
+    if "exposed secrets" in t or "github" in t:
+        return "A07:2021 Identification & Authentication Failures | CWE-798"
+    if "sensitive file" in t:
+        return "A01:2021 Broken Access Control | CWE-538"
+    if "admin" in t:
+        return "A01:2021 Broken Access Control | CWE-284"
+    if "redirect" in t and "https redirect" not in t:
         return "A01:2021 Broken Access Control | CWE-601"
     if "cors" in t:
         return "A05:2021 Security Misconfiguration | CWE-942"
-    if "tls" in t or "mixed content" in t or "insecure form" in t:
-        return "A02:2021 Cryptographic Failures | CWE-319"
+    if "directory listing" in t:
+        return "A05:2021 Security Misconfiguration | CWE-548"
+    if "cache-control" in t or "cache control" in t:
+        return "A05:2021 Security Misconfiguration | CWE-525"
+    if "verbose error" in t or "stack trace" in t:
+        return "A05:2021 Security Misconfiguration | CWE-209"
+    if "http method" in t or "trace" in t:
+        return "A05:2021 Security Misconfiguration | CWE-693"
     if "sri" in t or "subresource integrity" in t:
         return "A08:2021 Software & Data Integrity Failures | CWE-353"
     if "outdated" in t or "cve" in t:
         return "A06:2021 Vulnerable & Outdated Components | CWE-1104"
+    if "mixed content" in t or "insecure form" in t or "https redirect" in t:
+        return "A02:2021 Cryptographic Failures | CWE-319"
+    if "deprecated tls" in t or "cipher" in t:
+        return "A02:2021 Cryptographic Failures | CWE-326"
+    if "tls" in t or "ssl" in t or "certificate" in t:
+        return "A02:2021 Cryptographic Failures | CWE-295"
     if "cookie" in t:
         return "A05:2021 Security Misconfiguration | CWE-614"
     if "spf" in t or "dmarc" in t:
         return "A05:2021 Security Misconfiguration | CWE-290"
-    if "header" in t or "csp" in t or "security posture" in t:
+    if "threat intelligence" in t or "virustotal" in t or "abuseipdb" in t or "greynoise" in t:
+        return "A05:2021 Security Misconfiguration | CWE-200"
+    if "technology header" in t:
+        return "A05:2021 Security Misconfiguration | CWE-200"
+    if "header" in t or "csp" in t or "hsts" in t or "caa" in t or "security posture" in t or "security.txt" in t or "noopener" in t:
         return "A05:2021 Security Misconfiguration | CWE-693"
-    if "secret" in t or "github" in t:
-        return "A02:2021 Cryptographic Failures | CWE-798"
     return "A05:2021 Security Misconfiguration | CWE-16"

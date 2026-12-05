@@ -1,7 +1,7 @@
 """
-GitHub Intelligence Module — 100% Free
+GitHub Defensive Intelligence Module — 100% Free
 Uses GitHub REST API (unauthenticated = 60 req/hr, with free token = 5000 req/hr)
-Searches for CVE PoCs, exploit repos, and vulnerable code patterns.
+Searches for defensive security tools and leaked credential exposure referencing a domain.
 """
 
 import requests
@@ -22,12 +22,6 @@ def _headers() -> dict:
     if token:
         h["Authorization"] = f"Bearer {token}"
     return h
-
-
-def search_cve_poc(cve_id: str) -> list[dict]:
-    """Search GitHub for PoC repositories for a given CVE."""
-    query = f"{cve_id} poc OR exploit OR vulnerability"
-    return search_repos(query)
 
 
 def search_repos(query: str, sort: str = "stars", per_page: int = 15) -> list[dict]:
@@ -88,14 +82,13 @@ def search_code(query: str, language: str = "", per_page: int = 10) -> list[dict
 
 
 def search_security_tools(category: str = "recon") -> list[dict]:
-    """Search for popular security tools by category."""
+    """Search for popular defensive security and auditing tools by category."""
     categories = {
-        "recon": "reconnaissance subdomain enumeration tool",
-        "sqli": "sql injection scanner tool",
-        "xss": "xss scanner cross-site scripting tool",
-        "fuzzer": "web fuzzer directory brute force tool",
-        "exploit": "exploit framework penetration testing",
-        "ssrf": "ssrf server side request forgery scanner",
+        "recon": "passive reconnaissance asset discovery tool",
+        "posture": "security posture header tls audit tool",
+        "sast": "static code security analysis linter",
+        "sca": "software composition vulnerability dependency scanner",
+        "secrets": "secret scanning credential leak detection tool",
     }
     query = categories.get(category, category) + " topic:security"
     return search_repos(query, sort="stars")
@@ -132,7 +125,9 @@ def get_file_content(repo_full_name: str, file_path: str) -> str:
 
 
 def search_secrets_patterns(domain: str) -> list[dict]:
-    """Look for exposed secrets referencing a domain on GitHub."""
+    """Look for exposed secrets referencing a domain on GitHub (requires github_token)."""
+    if not config.get("github_token"):
+        return []
     queries = [
         f'"{domain}" password',
         f'"{domain}" api_key',

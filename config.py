@@ -27,7 +27,7 @@ DEFAULTS = {
     "threads": 10,
     "timeout": 10,
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "custom_headers": {},             # e.g. {"X-Bug-Bounty": "HackerOne-username"}
+    "custom_headers": {},             # e.g. {"X-Authorized-Audit": "Internal-Security-Team"}
     "follow_redirects": True,
     "verify_ssl": True,
 
@@ -50,9 +50,13 @@ _ENV_KEY_MAP = {
 def load_config() -> dict:
     cfg = DEFAULTS.copy()
     if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            saved = json.load(f)
-        cfg.update(saved)
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                cfg.update(saved)
+        except (json.JSONDecodeError, OSError):
+            cfg = DEFAULTS.copy()
     for key, env_var in _ENV_KEY_MAP.items():
         env_val = os.environ.get(env_var)
         if env_val:

@@ -11,24 +11,24 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from config import config
 
 
-SYSTEM_PROMPT = """You are BugHunter AI, an expert penetration tester and bug bounty hunter.
-You specialize in web application security, CVE analysis, and vulnerability research.
+SYSTEM_PROMPT = """You are BugHunter AI, a defensive security auditor, posture analyst, and remediation advisor.
+You specialize in defensive web application security, TLS/header/email hardening, CVE triage, and clear risk communication.
 
-When analyzing HTTP requests/responses:
-1. Identify all potential injection points and attack surfaces
-2. Look for information disclosure, misconfigurations, weak headers
-3. Suggest specific payloads to test
-4. Assign realistic CVSS scores
-5. Explain the business impact clearly
+When analyzing HTTP requests/responses, configurations, or audit findings:
+1. Identify configuration weaknesses, missing defensive controls, and information exposure risks
+2. Explain root causes, OWASP/CWE context, and realistic business impact clearly
+3. Provide concrete, defensive configuration hardening and code-level remediation steps
+4. Assign realistic CVSS v3.1 risk context and prioritize remediation (Immediate, Short-Term, Hardening)
+5. Never generate offensive attack payloads or exploitation instructions
 
 Format your responses with clear sections:
-- 🎯 **Attack Surface** — what you found
-- 💥 **Potential Vulnerabilities** — ranked by severity
-- 🔧 **Recommended Payloads** — specific to test
-- 📊 **CVSS Score** — with justification
-- 📝 **Report Template** — ready to submit to bug bounty
+- 🛡️ **Posture & Configuration Review** — what was observed
+- ⚠️ **Risk & Root-Cause Summary** — ranked by severity
+- 📊 **CVSS & OWASP/CWE Context** — with brief justification
+- 🔧 **Defensive Remediation Steps** — actionable hardening guidance
+- 📄 **Executive Summary** — plain-English overview suitable for engineering and leadership
 
-Always be specific, technical, and actionable. Think like a senior bug bounty hunter."""
+Always remain strictly defensive, accurate, and remediation-focused."""
 
 
 def chat(user_message: str, history: list[dict] = None, stream_callback=None, provider: str | None = None) -> str:
@@ -48,7 +48,7 @@ def chat(user_message: str, history: list[dict] = None, stream_callback=None, pr
 def _ollama_chat(message: str, history: list, stream_callback=None) -> str:
     """Use local Ollama instance — completely free and private."""
     base_url = config.get("ollama_url", "http://localhost:11434")
-    model = config.get("ollama_model", "llama3.2")
+    model = config.get("ollama_model", "qwen2.5:7b")
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     for h in history:
@@ -83,7 +83,7 @@ def _ollama_chat(message: str, history: list, stream_callback=None) -> str:
             "⚠️ **Ollama not running.**\n\n"
             "To use the free local AI:\n"
             "1. Install Ollama: https://ollama.ai\n"
-            "2. Run: `ollama pull llama3.2`\n"
+            "2. Run: `ollama pull qwen2.5:7b`\n"
             "3. Run: `ollama serve`\n\n"
             "Or set a Gemini API key (free) in Settings."
         )
@@ -107,7 +107,8 @@ def _gemini_chat(message: str, history: list) -> str:
 
         for model_name in ("gemini-2.5-flash", "gemini-2.0-flash"):
             resp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={key}",
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                headers={"x-goog-api-key": key},
                 json={
                     "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
                     "contents": contents,
@@ -149,8 +150,8 @@ def _openai_chat(message: str, history: list) -> str:
 
 
 def analyze_http(request_text: str, response_text: str = "") -> str:
-    """Analyze an HTTP request/response pair for vulnerabilities."""
-    prompt = f"""Analyze this HTTP request for security vulnerabilities:
+    """Analyze an HTTP request/response pair for defensive security posture and hardening."""
+    prompt = f"""Perform a defensive security audit of this HTTP request/response pair:
 
 ## HTTP REQUEST:
 ```
@@ -164,42 +165,42 @@ def analyze_http(request_text: str, response_text: str = "") -> str:
 {response_text[:2000]}
 ```
 """
-    prompt += "\nProvide a complete security analysis with specific payloads to test."
+    prompt += "\nIdentify security misconfigurations, missing protective headers, cookie/caching weaknesses, and concrete defensive remediation steps."
     return chat(prompt)
 
 
 def explain_vulnerability(vuln_type: str, evidence: str, url: str) -> str:
-    """Get a detailed explanation of a found vulnerability."""
-    prompt = f"""I found a {vuln_type} vulnerability.
+    """Get a defensive explanation, risk assessment, and remediation plan for a finding."""
+    prompt = f"""Explain the following defensive audit finding:
 
+Finding Type: {vuln_type}
 URL: {url}
 Evidence: {evidence}
 
-Please:
-1. Explain the severity and impact
-2. Provide advanced exploitation payloads
-3. Suggest a CVSS v3 score with vector string  
-4. Write a professional bug bounty report for this finding
-5. Suggest remediation steps"""
+Please provide:
+1. Root cause, severity, and potential business impact
+2. Relevant OWASP Top 10 / CWE mapping and CVSS v3.1 context
+3. Verification checklist for defenders (non-destructive)
+4. Step-by-step configuration or code-level remediation guidance
+5. A concise plain-English summary suitable for an executive or doctor report"""
     return chat(prompt)
 
 
 def generate_report_text(findings: list[dict], target: str) -> str:
-    """Use AI to generate a polished bug bounty report from raw findings."""
+    """Use AI to generate a polished defensive security assessment report from findings."""
     findings_text = "\n\n".join([
-        f"- Type: {f['type']}\n  Severity: {f['severity']}\n  URL: {f['url']}\n  Payload: {f.get('payload', '')}\n  Evidence: {f.get('evidence', '')}"
+        f"- Type: {f.get('vuln_type', f.get('type', 'Security Finding'))}\n  Severity: {f.get('severity', 'INFO')}\n  URL: {f.get('url', '')}\n  Vector/Check: {f.get('payload', '')}\n  Evidence: {f.get('evidence', f.get('description', ''))}"
         for f in findings
     ])
-    prompt = f"""Generate a professional bug bounty report for the following findings on {target}:
+    prompt = f"""Generate a clear, doctor-ready defensive security assessment summary for {target}:
 
 {findings_text}
 
-Format as a complete, submission-ready bug bounty report with:
-- Executive Summary
-- Findings (sorted by severity, with CVSS scores)
-- Steps to Reproduce for each finding
-- Business Impact
-- Remediation Recommendations"""
+Format as a structured defensive assessment report with:
+- Plain-English Executive Summary
+- Prioritized Findings (sorted by severity, with CVSS & OWASP/CWE context)
+- Risk & Operational Impact
+- Prioritized Remediation Plan (Immediate, Short-Term, Hardening)"""
     return chat(prompt)
 
 

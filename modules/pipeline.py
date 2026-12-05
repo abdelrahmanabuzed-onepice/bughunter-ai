@@ -1,6 +1,7 @@
 """
-Automated Hunt Pipeline — Orchestrates the full scan automatically.
-Given a domain, runs: Recon → Exploit Search → Vuln Scan → AI Analysis → Report
+Automated Defensive Audit Pipeline — Orchestrates the full assessment automatically.
+Given a target domain or URL, runs:
+Target Setup → Passive Recon & Posture → CVE & Threat Intel → Defensive Checks → AI Remediation → Doctor-Ready Report
 Creates a dedicated output folder for every target.
 """
 
@@ -9,25 +10,23 @@ from __future__ import annotations
 import os
 import re
 import sys
-import time
 import json
-import threading
 from datetime import datetime
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse, parse_qs, urlunparse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from config import config
-from db.database import new_session, add_finding, log_scan, get_findings
+from db.database import new_session, add_finding
 
 # ── Phase definitions ──────────────────────────────────────────────────────────
 
 PHASES = [
-    {"id": "setup",   "name": "Setting Up Target",          "icon": "📁"},
-    {"id": "recon",   "name": "Reconnaissance",              "icon": "🔍"},
-    {"id": "exploit", "name": "Exploit & CVE Intelligence",  "icon": "💣"},
-    {"id": "scan",    "name": "Vulnerability Scanning",      "icon": "⚡"},
-    {"id": "ai",      "name": "AI Analysis",                 "icon": "🤖"},
-    {"id": "report",  "name": "Generating Report",           "icon": "📄"},
+    {"id": "setup",  "name": "Target & Scope Setup",        "icon": "📁"},
+    {"id": "recon",  "name": "Passive Recon & Posture",     "icon": "🔍"},
+    {"id": "intel",  "name": "CVE & Threat Intelligence",   "icon": "🛡️"},
+    {"id": "scan",   "name": "Defensive Audit Checks",      "icon": "✅"},
+    {"id": "ai",     "name": "AI Remediation Analysis",     "icon": "🤖"},
+    {"id": "report", "name": "Doctor-Ready Report Export",  "icon": "📄"},
 ]
 
 
@@ -123,6 +122,8 @@ class HuntPipeline:
         self.tech_stack = []
         self.security_headers = None
         self.posture_report = None
+        self._baseline_headers = {}
+        self._baseline_body = ""
         self.skip_ai = skip_ai
         self.posture_only = posture_only
         self.use_free_apis = use_free_apis
@@ -132,7 +133,7 @@ class HuntPipeline:
     # ── Public API ─────────────────────────────────────────────────────────────
 
     def start(self):
-        """Run the full pipeline in the current thread."""
+        """Run the full defensive audit pipeline in the current thread."""
         self.on_log(f"Target: {self.domain}", "info")
         self.on_log(f"Output: {self.out_dir}", "muted")
 
@@ -141,9 +142,10 @@ class HuntPipeline:
             if self.stop_flag: return
             self._phase_recon()
             if self.stop_flag: return
-            if not self.posture_only:
-                self._phase_exploit_intel()
+            if not self.posture_only or self.use_free_apis:
+                self._phase_intel()
                 if self.stop_flag: return
+            if not self.posture_only:
                 self._phase_scan()
                 if self.stop_flag: return
             self._phase_ai()
@@ -170,25 +172,35 @@ class HuntPipeline:
             "scan_started": datetime.now().isoformat(),
             "output_dir": self.out_dir,
         }
-        with open(os.path.join(self.out_dir, "target_info.json"), "w") as f:
+        with open(os.path.join(self.out_dir, "target_info.json"), "w", encoding="utf-8") as f:
             json.dump(info, f, indent=2)
 
         self.on_log(f"Session #{self.session_id} created", "success")
         self.on_phase("setup", "done")
 
-    # ── Phase 2: Recon ─────────────────────────────────────────────────────────
+    # ── Phase 2: Passive Recon & Posture ───────────────────────────────────────
 
     def _phase_recon(self):
         self.on_phase("recon", "running")
         recon_data = {}
 
+        from modules.recon.recon import is_private_or_internal_target
+        is_private = is_private_or_internal_target(self.hostname)
+        if is_private:
+            self.on_log(
+                "Private/internal target detected — skipping external OSINT/threat-intel lookups to preserve privacy.",
+                "info",
+            )
+
         # 1. DNS + crt.sh subdomains
-        self.on_log("Enumerating subdomains via crt.sh...", "info")
+        self.on_log("Enumerating subdomains (DNS" + ("" if is_private else " + crt.sh") + ")...", "info")
         try:
             from modules.recon.recon import enumerate_subdomains_crtsh, enumerate_subdomains_dns
-            crt_subs = enumerate_subdomains_crtsh(self.hostname)
-            dns_subs = enumerate_subdomains_dns(self.hostname,
-                callback=lambda r: self.on_log(f"  ✓ {r['subdomain']} → {r['ips'][0]}", "success"))
+            crt_subs = [] if is_private else enumerate_subdomains_crtsh(self.hostname)
+            dns_subs = enumerate_subdomains_dns(
+                self.hostname,
+                callback=lambda r: self.on_log(f"  ✓ {r['subdomain']} → {r['ips'][0]}", "success"),
+            )
             all_subs = {s["subdomain"] for s in crt_subs if "error" not in s}
             all_subs |= {s["subdomain"] for s in dns_subs}
             self.subdomains = list(all_subs)
@@ -197,18 +209,22 @@ class HuntPipeline:
         except Exception as e:
             self.on_log(f"Subdomain enum error: {e}", "warning")
 
-        # 2. HTTP Header fingerprint
+        # 2. HTTP Header fingerprint (defer header/cookie findings until posture_audit runs)
+        pending_missing_hdrs: list[str] = []
+        pending_cookies: list[dict] = []
         self.on_log("Fingerprinting headers and tech stack...", "info")
         try:
             from modules.recon.recon import fingerprint_headers
             hfp = fingerprint_headers(self.target_url)
             if "error" not in hfp:
                 self.tech_stack = hfp.get("tech_stack", [])
+                self._baseline_headers = hfp.get("headers", {}) or {}
                 recon_data["headers"] = hfp
                 recon_data["tech_stack"] = self.tech_stack
                 sec_hdrs = hfp.get("security_headers", {})
                 self.security_headers = sec_hdrs
-                missing_hdrs = sec_hdrs.get("missing", [])
+                pending_missing_hdrs = list(sec_hdrs.get("missing", []))
+                pending_cookies = list(hfp.get("cookies", []))
 
                 self.on_log(f"Server: {hfp.get('server','?')} | Tech: {', '.join(self.tech_stack) or 'Unknown'}", "info")
                 if sec_hdrs.get("summary"):
@@ -224,31 +240,6 @@ class HuntPipeline:
                         url=self.target_url,
                         cvss=7.4 if cors_info.get("severity") == "HIGH" else 5.3,
                     )
-
-                # Missing security headers = finding
-                if missing_hdrs:
-                    f = self._make_finding(
-                        vuln_type="Missing Security Headers",
-                        severity="LOW",
-                        title=f"Missing Security Headers ({len(missing_hdrs)})",
-                        description=f"The following security headers are absent: {', '.join(missing_hdrs)}",
-                        url=self.target_url, cvss=3.1
-                    )
-                    self.on_log(f"Missing headers: {', '.join(missing_hdrs)}", "warning")
-
-                # Check cookie flags
-                for cookie in hfp.get("cookies", []):
-                    if not cookie.get("secure") or not cookie.get("httponly"):
-                        issues = []
-                        if not cookie.get("secure"): issues.append("no Secure flag")
-                        if not cookie.get("httponly"): issues.append("no HttpOnly flag")
-                        self._make_finding(
-                            vuln_type="Insecure Cookie",
-                            severity="LOW",
-                            title=f"Insecure Cookie: {cookie['name']}",
-                            description=f"Cookie '{cookie['name']}' has: {', '.join(issues)}",
-                            url=self.target_url, cvss=3.5
-                        )
         except Exception as e:
             self.on_log(f"Header fingerprint error: {e}", "warning")
 
@@ -261,33 +252,35 @@ class HuntPipeline:
         except Exception as e:
             self.on_log(f"DNS records error: {e}", "warning")
 
-        # 4. Wayback Machine URLs
-        self.on_log("Mining Wayback Machine for URLs...", "info")
-        try:
-            from modules.recon.recon import wayback_interesting_urls
-            wb_cats = wayback_interesting_urls(self.hostname)
-            recon_data["wayback"] = wb_cats
-            total_urls = sum(len(v) for v in wb_cats.values())
-            self.on_log(f"Wayback: {total_urls} interesting URLs found", "success")
+        # 4. Wayback Machine URLs (public targets only)
+        if not is_private:
+            self.on_log("Mining Wayback Machine for URLs...", "info")
+            try:
+                from modules.recon.recon import wayback_interesting_urls
+                wb_cats = wayback_interesting_urls(self.hostname)
+                recon_data["wayback"] = wb_cats
+                total_urls = sum(len(v) for v in wb_cats.values())
+                self.on_log(f"Wayback: {total_urls} interesting URLs found", "success")
 
-            # Add param URLs to scan list
-            self.urls_to_scan.extend(wb_cats.get("params", [])[:20])
-            self.urls_to_scan.extend(wb_cats.get("php_asp", [])[:10])
-        except Exception as e:
-            self.on_log(f"Wayback error: {e}", "warning")
+                # Add param URLs to scan list
+                self.urls_to_scan.extend(wb_cats.get("params", [])[:20])
+                self.urls_to_scan.extend(wb_cats.get("php_asp", [])[:10])
+            except Exception as e:
+                self.on_log(f"Wayback error: {e}", "warning")
 
         # Always include base URL
         if self.target_url not in self.urls_to_scan:
             self.urls_to_scan.insert(0, self.target_url)
 
-        # 5. WHOIS
-        self.on_log("Running WHOIS lookup...", "info")
-        try:
-            from modules.recon.recon import whois_lookup
-            whois_data = whois_lookup(self.hostname)
-            recon_data["whois"] = whois_data
-        except Exception as e:
-            self.on_log(f"WHOIS error: {e}", "warning")
+        # 5. WHOIS (public targets only)
+        if not is_private:
+            self.on_log("Running WHOIS lookup...", "info")
+            try:
+                from modules.recon.recon import whois_lookup
+                whois_data = whois_lookup(self.hostname)
+                recon_data["whois"] = whois_data
+            except Exception as e:
+                self.on_log(f"WHOIS error: {e}", "warning")
 
         # 6. robots.txt
         self.on_log("Checking robots.txt...", "info")
@@ -296,15 +289,14 @@ class HuntPipeline:
             robots = get_robots_txt(self.target_url)
             recon_data["robots"] = robots
             if robots.get("disallowed"):
-                self.on_log(f"robots.txt: {len(robots['disallowed'])} disallowed paths (interesting!)", "warning")
-                # Add disallowed paths to scan list
+                self.on_log(f"robots.txt: {len(robots['disallowed'])} disallowed paths", "info")
                 for path in robots["disallowed"][:5]:
                     full = self.base_url + path if path.startswith("/") else self.base_url + "/" + path
                     self.urls_to_scan.append(full)
         except Exception as e:
             self.on_log(f"robots.txt error: {e}", "warning")
 
-        # Defensive Security Posture Audit (TLS, Headers/CSP, Cookies, SPF/DMARC)
+        # 7. Defensive Security Posture Audit (TLS, Headers/CSP, Cookies, HTML Assets, SPF/DMARC)
         self.on_log("Running Defensive Security Posture Audit (TLS, CSP, SPF/DMARC)...", "info")
         try:
             from modules.recon.posture_audit import run_posture_audit
@@ -315,6 +307,7 @@ class HuntPipeline:
                 "tls": posture.get("tls"),
                 "email_posture": posture.get("email_posture"),
                 "well_known": posture.get("well_known"),
+                "html_assets": posture.get("html_assets"),
             }
             sc = posture.get("scorecard", {})
             self.on_log(
@@ -333,200 +326,262 @@ class HuntPipeline:
         except Exception as e:
             self.on_log(f"Posture audit error: {e}", "warning")
 
+        # Conditional deduplication: emit fingerprint_headers header/cookie findings
+        # only when posture_audit did not produce header/cookie/posture findings
+        posture_http = (self.posture_report or {}).get("http_posture") or {}
+        posture_findings = (self.posture_report or {}).get("findings") or []
+        posture_covered_http = bool(
+            posture_http.get("headers_missing")
+            or posture_http.get("cookie_issues")
+            or any(pf.get("vuln_type") == "Security Posture" for pf in posture_findings)
+        )
+        if not posture_covered_http:
+            if pending_missing_hdrs:
+                self._make_finding(
+                    vuln_type="Missing Security Headers",
+                    severity="LOW",
+                    title=f"Missing Security Headers ({len(pending_missing_hdrs)})",
+                    description=f"The following security headers are absent: {', '.join(pending_missing_hdrs)}",
+                    url=self.target_url,
+                    cvss=3.1,
+                )
+                self.on_log(f"Missing headers: {', '.join(pending_missing_hdrs)}", "warning")
+
+            for cookie in pending_cookies:
+                if not cookie.get("secure") or not cookie.get("httponly"):
+                    issues = []
+                    if not cookie.get("secure"):
+                        issues.append("no Secure flag")
+                    if not cookie.get("httponly"):
+                        issues.append("no HttpOnly flag")
+                    self._make_finding(
+                        vuln_type="Insecure Cookie",
+                        severity="LOW",
+                        title=f"Insecure Cookie: {cookie['name']}",
+                        description=f"Cookie '{cookie['name']}' has: {', '.join(issues)}",
+                        url=self.target_url,
+                        cvss=3.5,
+                    )
+
         # Save recon data
         self._save_json("recon.json", recon_data)
-        self.on_log(f"Recon complete. {len(self.urls_to_scan)} URLs queued for scanning.", "success")
+        self.on_log(f"Recon complete. {len(self.urls_to_scan)} URLs queued for defensive checks.", "success")
         self.on_phase("recon", "done")
 
-    # ── Phase 3: Exploit Intelligence ─────────────────────────────────────────
+    # ── Phase 3: CVE & Threat Intelligence ─────────────────────────────────────
 
-    def _phase_exploit_intel(self):
-        self.on_phase("exploit", "running")
+    def _phase_intel(self):
+        self.on_phase("intel", "running")
         intel_data = {}
 
-        # Search CVEs for detected tech stack
-        if self.tech_stack:
-            for tech in self.tech_stack[:3]:
-                self.on_log(f"Searching CVEs for: {tech}", "info")
-                try:
-                    from modules.intel.nvd_cve import search_cves
-                    cves = search_cves(tech, results_per_page=5)
-                    intel_data[f"cves_{tech}"] = cves
-                    critical = [c for c in cves if c.get("cvss_score", 0) >= 9.0]
-                    high     = [c for c in cves if 7.0 <= c.get("cvss_score", 0) < 9.0]
-                    if critical:
-                        self.on_log(f"  ⚠ {len(critical)} CRITICAL CVEs for {tech}!", "error")
-                        for c in critical[:2]:
-                            self._make_finding(
-                                vuln_type="Known CVE",
-                                severity="CRITICAL",
-                                title=f"{c['id']} — {tech}",
-                                description=c.get("description", "")[:300],
-                                url=self.target_url,
-                                cvss=c.get("cvss_score", 9.0)
-                            )
-                    if high:
-                        self.on_log(f"  ! {len(high)} HIGH severity CVEs for {tech}", "warning")
-                except Exception as e:
-                    self.on_log(f"CVE search error: {e}", "warning")
+        from modules.recon.recon import is_private_or_internal_target
+        is_private = is_private_or_internal_target(self.hostname)
 
-        # Search Exploit-DB for tech stack
-        for tech in self.tech_stack[:2]:
-            self.on_log(f"Searching Exploit-DB for: {tech}", "info")
+        if not self.posture_only:
+            # Warm CISA KEV catalog once per run
             try:
-                from modules.intel.exploitdb import search_exploits
-                exploits = search_exploits(tech)
-                intel_data[f"exploitdb_{tech}"] = exploits[:10]
-                self.on_log(f"  Found {len(exploits)} Exploit-DB entries for {tech}", "info")
+                from modules.intel.nvd_cve import get_kev_catalog, search_cves
+                get_kev_catalog()
             except Exception as e:
-                self.on_log(f"Exploit-DB error: {e}", "warning")
+                self.on_log(f"CISA KEV warm error: {e}", "warning")
 
-        # GitHub PoC search for domain
-        self.on_log(f"Searching GitHub for domain-specific findings...", "info")
-        try:
-            from modules.intel.github_search import search_secrets_patterns, search_repos
-            secrets = search_secrets_patterns(self.hostname)
-            intel_data["github_secrets"] = secrets
-            if secrets and "error" not in secrets[0]:
-                self.on_log(f"  ⚠ Found {len(secrets)} potential secret exposures on GitHub!", "error")
-                if secrets:
-                    self._make_finding(
-                        vuln_type="Exposed Secrets on GitHub",
-                        severity="HIGH",
-                        title=f"Possible credentials/secrets for {self.domain} on GitHub",
-                        description=f"Found {len(secrets)} GitHub code files referencing {self.domain} with possible credentials.",
-                        url=f"https://github.com/search?q={self.domain}+password&type=code",
-                        cvss=7.5
-                    )
-        except Exception as e:
-            self.on_log(f"GitHub search error: {e}", "warning")
+            # Search CVEs for detected tech stack
+            if self.tech_stack:
+                for tech in self.tech_stack[:3]:
+                    self.on_log(f"Searching NVD CVEs for: {tech}", "info")
+                    try:
+                        from modules.intel.nvd_cve import search_cves
+                        cves = search_cves(tech, results_per_page=5)
+                        intel_data[f"cves_{tech}"] = cves
+                        critical = [c for c in cves if c.get("cvss_score", 0) >= 9.0]
+                        high = [c for c in cves if 7.0 <= c.get("cvss_score", 0) < 9.0]
+                        if critical:
+                            self.on_log(f"  ⚠ {len(critical)} CRITICAL CVEs for {tech}!", "error")
+                            for c in critical[:2]:
+                                kev_note = " [CISA KEV]" if c.get("in_cisa_kev") else ""
+                                self._make_finding(
+                                    vuln_type="Known CVE",
+                                    severity="CRITICAL",
+                                    title=f"{c['id']} — {tech}{kev_note}",
+                                    description=c.get("description", "")[:300],
+                                    url=self.target_url,
+                                    cvss=c.get("cvss_score", 9.0),
+                                )
+                        if high:
+                            self.on_log(f"  ! {len(high)} HIGH severity CVEs for {tech}", "warning")
+                    except Exception as e:
+                        self.on_log(f"CVE search error: {e}", "warning")
+
+            # GitHub defensive secret-leak check (public targets only)
+            if not is_private:
+                self.on_log("Checking GitHub for domain-referencing secret exposures...", "info")
+                try:
+                    from modules.intel.github_search import search_secrets_patterns
+                    secrets = search_secrets_patterns(self.hostname)
+                    intel_data["github_secrets"] = secrets
+                    if secrets and "error" not in secrets[0]:
+                        self.on_log(f"  ⚠ Found {len(secrets)} potential secret exposures on GitHub!", "error")
+                        self._make_finding(
+                            vuln_type="Exposed Secrets on GitHub",
+                            severity="HIGH",
+                            title=f"Possible credentials/secrets for {self.domain} on GitHub",
+                            description=f"Found {len(secrets)} GitHub code files referencing {self.domain} with possible credentials.",
+                            url=f"https://github.com/search?q={self.domain}+password&type=code",
+                            cvss=7.5,
+                        )
+                except Exception as e:
+                    self.on_log(f"GitHub search error: {e}", "warning")
 
         if self.use_free_apis:
-            self.on_log("Querying optional Free Threat-Intel APIs (urlscan.io, VirusTotal, AbuseIPDB)...", "info")
-            try:
-                from modules.intel.free_apis import run_free_intel_apis
-                free_intel = run_free_intel_apis(self.hostname, config)
-                intel_data["free_apis"] = free_intel
-                us = free_intel.get("urlscan", {})
-                if not us.get("error"):
-                    self.on_log(f"  urlscan.io: {us.get('total_scans', 0)} public scan(s) found", "info")
-                for ff in free_intel.get("findings", []):
-                    self._make_finding(
-                        vuln_type=ff["vuln_type"],
-                        severity=ff["severity"],
-                        title=ff["title"],
-                        description=ff["description"],
-                        url=ff["url"],
-                        cvss=ff.get("cvss_score", 0.0),
-                    )
-            except Exception as e:
-                self.on_log(f"Free APIs intel error: {e}", "warning")
+            if is_private:
+                self.on_log(
+                    "Private/internal target detected — skipping external free threat-intel APIs to preserve privacy.",
+                    "info",
+                )
+            else:
+                self.on_log(
+                    "Querying optional Free Threat-Intel APIs (urlscan.io, VirusTotal, AbuseIPDB, GreyNoise)...",
+                    "info",
+                )
+                try:
+                    from modules.intel.free_apis import run_free_intel_apis
+                    free_intel = run_free_intel_apis(self.hostname, config)
+                    intel_data["free_apis"] = free_intel
+                    us = free_intel.get("urlscan", {})
+                    if not us.get("error"):
+                        self.on_log(f"  urlscan.io: {us.get('total_scans', 0)} public scan(s) found", "info")
+                    gn = free_intel.get("greynoise", {})
+                    if gn.get("enabled") and not gn.get("error"):
+                        self.on_log(f"  GreyNoise: classification={gn.get('classification', 'unknown')}", "info")
+                    for ff in free_intel.get("findings", []):
+                        self._make_finding(
+                            vuln_type=ff["vuln_type"],
+                            severity=ff["severity"],
+                            title=ff["title"],
+                            description=ff["description"],
+                            url=ff["url"],
+                            cvss=ff.get("cvss_score", 0.0),
+                        )
+                except Exception as e:
+                    self.on_log(f"Free APIs intel error: {e}", "warning")
 
         self._save_json("intel.json", intel_data)
-        self.on_log("Exploit intelligence phase complete.", "success")
-        self.on_phase("exploit", "done")
+        self.on_log("Threat & CVE intelligence phase complete.", "success")
+        self.on_phase("intel", "done")
 
-    # ── Phase 4: Vulnerability Scan ────────────────────────────────────────────
+    # ── Phase 4: Defensive Audit Checks ────────────────────────────────────────
 
     def _phase_scan(self):
         self.on_phase("scan", "running")
-        scan_data = {"findings": [], "dir_fuzz": []}
+        scan_data = {"findings": [], "exposed_paths": []}
 
-        # 1. Directory fuzzing on main target
-        self.on_log(f"Directory fuzzing: {self.base_url}", "info")
-        try:
-            from modules.scanner.scanner import dir_fuzz
-            dirs = dir_fuzz(self.base_url, callback=lambda r: (
-                self.on_log(f"  [{r['status']}] {r['url']}", "success" if r["status"] == 200 else "muted")
-                if r.get("interesting") else None
-            ))
-            found_dirs = [d for d in dirs if d["status"] in [200, 403]]
-            scan_data["dir_fuzz"] = found_dirs
-            self.on_log(f"Dir fuzz: {len(found_dirs)} paths found", "success")
-
-            # 403 admin pages are interesting
-            admin_403 = [d for d in dirs if d["status"] == 403 and
-                         any(p in d["url"].lower() for p in ["admin", "panel", "dashboard"])]
-            for d in admin_403:
-                self._make_finding(
-                    vuln_type="Forbidden Admin Panel",
-                    severity="MEDIUM",
-                    title=f"Admin panel detected (403): {d['url']}",
-                    description="An admin panel was found but returned 403 Forbidden. May be bypassable.",
-                    url=d["url"], cvss=5.3
-                )
-        except Exception as e:
-            self.on_log(f"Dir fuzz error: {e}", "warning")
-
-        # 2. Test each URL with params for vulnerabilities
         from modules.scanner.scanner import (
-            test_sqli, test_sqli_time_based, test_xss,
-            test_ssrf, test_lfi, test_open_redirect, test_ssti
+            audit_exposed_paths,
+            audit_http_methods,
+            audit_security_rules,
+            audit_error_disclosure,
+            audit_input_reflection,
+            audit_redirect_validation,
         )
 
-        urls_with_params = [u for u in self.urls_to_scan if "?" in u and "=" in u]
-        self.on_log(f"Testing {len(urls_with_params)} parameterized URLs for vulns...", "info")
+        def _record_scan_finding(f: dict, context_label: str = ""):
+            ftype = f.get("type", "Defensive Audit Finding")
+            evidence = f.get("evidence", "")
+            if ftype == "Restricted Admin Interface":
+                evidence = (
+                    "An administrative interface responded with 403 Forbidden; "
+                    "verify access controls, network allowlisting, and authentication enforcement remain strict."
+                )
+            title = f"{ftype} ({context_label})" if context_label else ftype
+            recorded = self._make_finding(
+                vuln_type=ftype,
+                severity=f.get("severity", "INFO"),
+                title=title,
+                description=evidence,
+                url=f.get("url", self.target_url),
+                parameter=f.get("parameter", ""),
+                payload=f.get("payload", ""),
+                cvss=f.get("cvss", 0.0),
+            )
+            scan_data["findings"].append(recorded)
 
-        for i, url in enumerate(urls_with_params[:30]):  # cap at 30 URLs
+        # 1. Exposed misconfiguration paths & sensitive files
+        self.on_log(f"Auditing exposed paths & sensitive files: {self.base_url}", "info")
+        try:
+            exposed = audit_exposed_paths(
+                self.base_url,
+                callback=lambda f: _record_scan_finding(f),
+            )
+            scan_data["exposed_paths"] = exposed
+            self.on_log(f"Exposed path audit complete ({len(exposed)} item(s))", "success")
+        except Exception as e:
+            self.on_log(f"Exposed path audit error: {e}", "warning")
+
+        # 2. Insecure HTTP methods (TRACE/TRACK)
+        self.on_log("Auditing HTTP methods (OPTIONS / TRACE)...", "info")
+        try:
+            audit_http_methods(
+                self.base_url,
+                callback=lambda f: _record_scan_finding(f),
+            )
+        except Exception as e:
+            self.on_log(f"HTTP method audit error: {e}", "warning")
+
+        # 3. Baseline defensive rules (directory listing, error traces, cache-control, outdated banners)
+        try:
+            audit_security_rules(
+                self.target_url,
+                self._baseline_headers,
+                self._baseline_body,
+                callback=lambda f: _record_scan_finding(f),
+            )
+        except Exception as e:
+            self.on_log(f"Defensive rules audit error: {e}", "warning")
+
+        # 4. Non-destructive parameter checks on discovered parameterized URLs
+        urls_with_params = [u for u in self.urls_to_scan if "?" in u and "=" in u]
+        self.on_log(f"Running defensive parameter checks on {len(urls_with_params)} URLs...", "info")
+
+        for i, url in enumerate(urls_with_params[:30]):
             if self.stop_flag:
                 break
-            self.on_log(f"  [{i+1}/{min(len(urls_with_params),30)}] Testing: {url[:70]}...", "muted")
+            self.on_log(f"  [{i+1}/{min(len(urls_with_params),30)}] Checking: {url[:70]}...", "muted")
             try:
-                from urllib.parse import urlparse, parse_qs
                 parsed = urlparse(url)
                 params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
                 base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+                path_label = parsed.path or "/"
 
-                def cb(f):
-                    self._make_finding(**{
-                        "vuln_type": f["type"], "severity": f["severity"],
-                        "title": f"{f['type']} in {parsed.path}",
-                        "description": f.get("evidence", ""),
-                        "url": f["url"], "parameter": f.get("parameter",""),
-                        "payload": f.get("payload",""), "cvss": f.get("cvss", 0.0)
-                    })
-
-                test_sqli(base, params, callback=cb)
-                test_xss(base, params, callback=cb)
-                test_ssrf(base, params, callback=cb)
-                test_lfi(base, params, callback=cb)
-                test_open_redirect(base, params, callback=cb)
-                test_ssti(base, params, callback=cb)
-
+                audit_error_disclosure(base, params, callback=lambda f, p=path_label: _record_scan_finding(f, p))
+                audit_input_reflection(base, params, callback=lambda f, p=path_label: _record_scan_finding(f, p))
+                audit_redirect_validation(base, params, callback=lambda f, p=path_label: _record_scan_finding(f, p))
             except Exception as e:
-                self.on_log(f"  Scan error on {url[:50]}: {e}", "warning")
+                self.on_log(f"  Check error on {url[:50]}: {e}", "warning")
 
-        # Also test base URL with common injectable params
-        self.on_log("Testing base URL with common injectable parameters...", "info")
+        # 5. Base URL defensive parameter checks using safe RFC 2606 target
+        self.on_log("Running defensive checks on base URL parameters...", "info")
         common_params = [
-            {"id": "1"}, {"page": "home"}, {"q": "test"},
-            {"search": "test"}, {"url": "https://test.com"},
-            {"redirect": "https://test.com"}, {"file": "index"},
-            {"path": "/home"}, {"template": "index"},
+            {"id": "1"},
+            {"page": "home"},
+            {"q": "audit"},
+            {"url": "https://example.invalid"},
+            {"redirect": "https://example.invalid"},
         ]
-        for params in common_params[:5]:
+        for params in common_params:
             if self.stop_flag:
                 break
             try:
-                def cb(f):
-                    self._make_finding(**{
-                        "vuln_type": f["type"], "severity": f["severity"],
-                        "title": f"{f['type']} via common parameter",
-                        "description": f.get("evidence", ""),
-                        "url": f["url"], "parameter": f.get("parameter",""),
-                        "payload": f.get("payload",""), "cvss": f.get("cvss", 0.0)
-                    })
-                test_sqli(self.base_url, params, callback=cb)
-                test_xss(self.base_url, params, callback=cb)
-                test_ssrf(self.base_url, params, callback=cb)
+                audit_error_disclosure(self.base_url, params, callback=lambda f: _record_scan_finding(f, "common parameter"))
+                audit_input_reflection(self.base_url, params, callback=lambda f: _record_scan_finding(f, "common parameter"))
+                audit_redirect_validation(self.base_url, params, callback=lambda f: _record_scan_finding(f, "common parameter"))
             except Exception:
                 pass
 
         self._save_json("scan_results.json", scan_data)
-        self.on_log(f"Scan complete. Total findings so far: {len(self.findings)}", "success")
+        self.on_log(f"Defensive audit complete. Total findings so far: {len(self.findings)}", "success")
         self.on_phase("scan", "done")
 
-    # ── Phase 5: AI Analysis ───────────────────────────────────────────────────
+    # ── Phase 5: AI Remediation Analysis ───────────────────────────────────────
 
     def _phase_ai(self):
         self.on_phase("ai", "running")
@@ -534,7 +589,7 @@ class HuntPipeline:
             self.on_log("AI analysis skipped (Fast Mode / Off)", "info")
             self.on_phase("ai", "done")
             return
-        self.on_log("Sending findings to AI for analysis and enrichment...", "info")
+        self.on_log("Sending findings to AI for defensive remediation analysis...", "info")
 
         try:
             from modules.ai_engine.engine import chat, check_ollama_status
@@ -545,9 +600,9 @@ class HuntPipeline:
             if chosen == "ollama":
                 status = check_ollama_status()
                 if not status["running"]:
-                    if self.use_free_apis and config.get("gemini_api_key"):
+                    if self.ai_provider == "auto" and config.get("gemini_api_key"):
                         chosen = "gemini"
-                        self.on_log("Ollama offline — falling back to Free Gemini API", "info")
+                        self.on_log("Ollama offline — falling back to Gemini API", "info")
                     else:
                         self.on_log("Ollama not running — skipping AI analysis", "warning")
                         self.on_phase("ai", "done")
@@ -556,41 +611,45 @@ class HuntPipeline:
                 self.on_log("Gemini selected but no gemini_api_key configured — skipping AI analysis", "warning")
                 self.on_phase("ai", "done")
                 return
+            elif chosen == "openai" and not config.get("openai_api_key"):
+                self.on_log("OpenAI selected but no openai_api_key configured — skipping AI analysis", "warning")
+                self.on_phase("ai", "done")
+                return
 
-            # Build context for AI
             tech = ", ".join(self.tech_stack) or "Unknown"
             subs_count = len(self.subdomains)
+            sc = (self.posture_report or {}).get("scorecard") or {}
+            grade_txt = f"{sc.get('grade', 'N/A')} ({sc.get('score', 'N/A')}/100)" if sc else "Not computed"
             findings_summary = "\n".join([
                 f"- [{f['severity']}] {f['vuln_type']}: {f['title']} (CVSS: {f.get('cvss_score', f.get('cvss', 'N/A'))})"
                 for f in self.findings
-            ]) or "No vulnerabilities detected yet."
+            ]) or "No security findings detected."
 
-            prompt = f"""I ran an automated bug bounty scan on {self.domain}.
+            prompt = f"""I completed a strictly defensive security posture audit on {self.domain}.
 
 Tech Stack: {tech}
-Subdomains found: {subs_count}
-URLs scanned: {len(self.urls_to_scan)}
+Subdomains observed: {subs_count}
+URLs checked: {len(self.urls_to_scan)}
+Posture Scorecard: {grade_txt}
 
 Findings:
 {findings_summary}
 
-Based on this, please:
-1. Identify the highest-priority attack vectors I should test manually
-2. Suggest 3-5 additional specific tests based on the tech stack
-3. Rate the overall attack surface (Low/Medium/High/Critical)
-4. Give me 3 specific curl commands to test manually
-5. Write a 2-paragraph executive summary for the bug bounty report"""
+Based on this defensive assessment, please:
+1. Prioritize the findings into Immediate, Short-Term, and Hardening tiers based on real defensive risk
+2. Provide concrete configuration hardening and code-level remediation steps for the top findings
+3. Recommend 3-5 defensive verification checks relevant to the detected tech stack
+4. Write a 2-paragraph plain-English executive summary suitable for sending to the doctor"""
 
-            self.on_log(f"AI analyzing attack surface via {chosen}...", "info")
+            self.on_log(f"AI analyzing remediation priorities via {chosen}...", "info")
             ai_response = chat(prompt, provider=chosen)
             self._save_text("ai_analysis.txt", ai_response)
-            self.on_log("AI analysis complete.", "success")
+            self.on_log("AI remediation analysis complete.", "success")
 
-            # Save AI analysis as a special finding
             self.findings.append({
                 "vuln_type": "AI Analysis",
                 "severity": "INFO",
-                "title": "AI Security Analysis",
+                "title": "AI Defensive Remediation Analysis",
                 "description": ai_response,
                 "url": self.target_url,
                 "cvss_score": 0,
@@ -602,33 +661,23 @@ Based on this, please:
 
         self.on_phase("ai", "done")
 
-    # ── Phase 6: Report ────────────────────────────────────────────────────────
+    # ── Phase 6: Doctor-Ready Report Export ────────────────────────────────────
 
     def _phase_report(self):
         self.on_phase("report", "running")
-        self.on_log("Generating comprehensive report...", "info")
+        self.on_log("Generating doctor-ready assessment reports...", "info")
 
         try:
             from modules.reporter import (
-                export_report,
                 generate_html,
                 generate_json_report,
                 generate_markdown,
             )
 
-            # Exclude AI analysis from vuln findings for report
             vuln_findings = [f for f in self.findings if f.get("vuln_type") != "AI Analysis"]
             ai_analysis = next((f["description"] for f in self.findings if f.get("ai_generated")), "")
 
-            # Save Markdown
-            md = generate_markdown(vuln_findings, self.target_url)
-            if ai_analysis:
-                md += f"\n\n---\n\n## 🤖 AI Security Analysis\n\n{ai_analysis}\n"
-            md_path = os.path.join(self.out_dir, "report.md")
-            with open(md_path, "w", encoding="utf-8") as f:
-                f.write(md)
-
-            # Recompute posture scorecard with all findings before report export
+            # Recompute posture scorecard with all findings and html_assets before report export
             if self.posture_report:
                 from modules.recon.posture_audit import compute_security_score
                 self.posture_report["scorecard"] = compute_security_score(
@@ -636,7 +685,21 @@ Based on this, please:
                     self.posture_report.get("http_posture", {}),
                     self.posture_report.get("email_posture", {}),
                     vuln_findings,
+                    html_assets=self.posture_report.get("html_assets"),
                 )
+
+            # Save Markdown
+            md = generate_markdown(
+                vuln_findings,
+                self.target_url,
+                security_headers=self.security_headers,
+                posture_report=self.posture_report,
+            )
+            if ai_analysis:
+                md += f"\n\n---\n\n## 🤖 AI Defensive Remediation Analysis\n\n{ai_analysis}\n"
+            md_path = os.path.join(self.out_dir, "report.md")
+            with open(md_path, "w", encoding="utf-8") as f:
+                f.write(md)
 
             # Save HTML
             html = generate_html(
@@ -660,11 +723,14 @@ Based on this, please:
             self._save_json("report.json", json_report)
             json_path = os.path.join(self.out_dir, "report.json")
 
+            defensive_grade = json_report.get("defensive_grade")
+
             # Write summary
             summary = {
                 "target": self.target_url,
                 "domain": self.domain,
                 "scan_completed": datetime.now().isoformat(),
+                "defensive_grade": defensive_grade,
                 "total_findings": len(vuln_findings),
                 "critical": len([f for f in vuln_findings if f.get("severity") == "CRITICAL"]),
                 "high":     len([f for f in vuln_findings if f.get("severity") == "HIGH"]),
@@ -681,8 +747,16 @@ Based on this, please:
             }
             self._save_json("summary.json", summary)
 
+            grade_str = (
+                f"{defensive_grade.get('grade', 'N/A')} ({defensive_grade.get('score', 0)}/100)"
+                if isinstance(defensive_grade, dict) else "N/A"
+            )
             self.on_log(f"Report saved to: {self.out_dir}", "success")
-            self.on_log(f"Total: {summary['total_findings']} findings | {summary['critical']} CRITICAL | {summary['high']} HIGH", "success")
+            self.on_log(
+                f"Defensive Grade: {grade_str} | Total: {summary['total_findings']} findings | "
+                f"{summary['critical']} CRITICAL | {summary['high']} HIGH",
+                "success",
+            )
             self.on_phase("report", "done")
             self.on_done({"html": html_path, "md": md_path, "json": json_path, "dir": self.out_dir, "summary": summary})
 

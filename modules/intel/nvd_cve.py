@@ -75,7 +75,8 @@ def lookup_cve(cve_id: str) -> dict:
             data = resp.json()
             vulns = data.get("vulnerabilities", [])
             if vulns:
-                parsed = _parse_cve(vulns[0]["cve"])
+                kev_map = get_kev_catalog()
+                parsed = _parse_cve(vulns[0]["cve"], kev_map=kev_map)
                 _NVD_CACHE[f"id:{cid}"] = (time.time(), parsed)
                 return parsed
         return {"error": f"CVE not found or API error (HTTP {resp.status_code})"}
@@ -99,7 +100,8 @@ def search_cves(keyword: str, results_per_page: int = 10) -> list[dict]:
         )
         if resp.status_code == 200:
             vulns = resp.json().get("vulnerabilities", [])
-            parsed = [_parse_cve(v["cve"]) for v in vulns]
+            kev_map = get_kev_catalog()
+            parsed = [_parse_cve(v["cve"], kev_map=kev_map) for v in vulns]
             _NVD_CACHE[cache_key] = (time.time(), parsed)
             return parsed
         return [{"error": f"HTTP {resp.status_code}"}]
@@ -126,7 +128,8 @@ def get_recent_cves(days: int = 7, results: int = 15) -> list[dict]:
         )
         if resp.status_code == 200:
             vulns = resp.json().get("vulnerabilities", [])
-            return [_parse_cve(v["cve"]) for v in vulns]
+            kev_map = get_kev_catalog()
+            return [_parse_cve(v["cve"], kev_map=kev_map) for v in vulns]
     except Exception as e:
         return [{"error": str(e)}]
     return []

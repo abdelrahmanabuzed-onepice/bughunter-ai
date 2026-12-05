@@ -1,11 +1,17 @@
 """
-Recon Module — DNS, Subdomains, crt.sh, Wayback Machine, Headers, WHOIS
+Recon Module — Passive DNS, Subdomains, crt.sh, Wayback Machine, Headers, WHOIS
 100% Free — no API keys needed.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import os
+import sys
+from urllib.parse import urlparse
+
 import requests
+
 try:
     import dns.resolver
 except ImportError:
@@ -14,22 +20,75 @@ try:
     import whois
 except ImportError:
     whois = None
-import json
-import re
-import sys, os
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-from config import config
-from urllib.parse import urlparse
 
-def get_headers():
-    h = {"User-Agent": config["user_agent"]}
-    if config.get("custom_headers"):
-        h.update(config["custom_headers"])
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from config import config
+
+
+_INTERNAL_SUFFIXES = (
+    ".local",
+    ".internal",
+    ".localhost",
+    ".lan",
+    ".home",
+    ".corp",
+    ".intranet",
+)
+
+
+def get_headers() -> dict[str, str]:
+    h = {"User-Agent": config.get("user_agent", "BugHunterAI/2.0")}
+    custom = config.get("custom_headers")
+    if isinstance(custom, dict) and custom:
+        h.update({str(k): str(v) for k, v in custom.items()})
     return h
 
-HEADERS = get_headers()
+
+def is_private_or_internal_target(hostname: str) -> bool:
+    """Return True if hostname refers to localhost, internal domain suffixes, or private/reserved IP space."""
+    raw = (hostname or "").strip().lower()
+    if not raw:
+        return True
+
+    # Handle full URL if accidentally passed
+    if "://" in raw:
+        parsed = urlparse(raw)
+        raw = (parsed.hostname or "").strip().lower()
+        if not raw:
+            return True
+
+    # Strip IPv6 brackets and optional port
+    if raw.startswith("["):
+        end_bracket = raw.find("]")
+        if end_bracket != -1:
+            host = raw[1:end_bracket]
+        else:
+            host = raw.strip("[]")
+    elif raw.count(":") == 1:
+        host, maybe_port = raw.split(":", 1)
+        if not maybe_port.isdigit():
+            host = raw
+    else:
+        host = raw
+
+    host = host.rstrip(".")
+    if not host or host == "localhost" or host.endswith(_INTERNAL_SUFFIXES):
+        return True
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        return bool(
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+        )
+    except ValueError:
+        return False
 
 
 # ── Subdomain Enumeration ──────────────────────────────────────────────────────
@@ -49,7 +108,7 @@ COMMON_SUBDOMAINS = [
 
 
 def enumerate_subdomains_dns(domain: str, callback=None) -> list[dict]:
-    """Brute-force subdomains via DNS resolution."""
+    """Enumerate common subdomains via passive DNS resolution."""
     if dns is None:
         return []
     found = []
@@ -72,8 +131,9 @@ def enumerate_subdomains_crtsh(domain: str) -> list[dict]:
     try:
         resp = requests.get(
             f"https://crt.sh/?q=%.{domain}&output=json",
-            headers=HEADERS,
-            timeout=15
+            headers=get_headers(),
+            timeout=max(int(config.get("timeout", 10)), 15),
+            verify=config.get("verify_ssl", True),
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -111,8 +171,9 @@ def wayback_urls(domain: str, limit: int = 100) -> list[str]:
                 "collapse": "urlkey",
                 "limit": limit,
             },
-            headers=HEADERS,
-            timeout=20
+            headers=get_headers(),
+            timeout=max(int(config.get("timeout", 10)), 20),
+            verify=config.get("verify_ssl", True),
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -171,17 +232,18 @@ def fingerprint_headers(url: str) -> dict:
     """Analyze HTTP headers for server, tech stack, and security misconfigs."""
     if not url.startswith("http"):
         url = f"https://{url}"
+    req_headers = get_headers()
     try:
         resp = requests.get(
             url,
-            headers=HEADERS,
-            timeout=config["timeout"],
-            verify=config["verify_ssl"],
-            allow_redirects=True
+            headers=req_headers,
+            timeout=config.get("timeout", 10),
+            verify=config.get("verify_ssl", True),
+            allow_redirects=True,
         )
         h = dict(resp.headers)
         sec_headers = grade_security_headers(h)
-        cors_info = analyze_cors_headers(h, request_origin=HEADERS.get("Origin", ""))
+        cors_info = analyze_cors_headers(h, request_origin=req_headers.get("Origin", ""))
         findings = {
             "status_code": resp.status_code,
             "final_url": resp.url,
@@ -363,9 +425,12 @@ def get_robots_txt(base_url: str) -> dict:
     if not base_url.startswith("http"):
         base_url = f"https://{base_url}"
     try:
-        resp = requests.get(f"{base_url.rstrip('/')}/robots.txt",
-                            headers=HEADERS, timeout=config["timeout"],
-                            verify=config["verify_ssl"])
+        resp = requests.get(
+            f"{base_url.rstrip('/')}/robots.txt",
+            headers=get_headers(),
+            timeout=config.get("timeout", 10),
+            verify=config.get("verify_ssl", True),
+        )
         if resp.status_code == 200:
             lines = resp.text.splitlines()
             disallowed = [l.split(":", 1)[1].strip() for l in lines

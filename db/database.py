@@ -14,7 +14,7 @@ DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bughunter.db
 
 
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -22,6 +22,7 @@ def get_conn():
 def init_db():
     conn = get_conn()
     c = conn.cursor()
+    c.execute("PRAGMA journal_mode=WAL;")
 
     c.execute("""
         CREATE TABLE IF NOT EXISTS sessions (

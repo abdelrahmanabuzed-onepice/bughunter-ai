@@ -1,30 +1,54 @@
 """
 Defensive Security Posture Auditor (v2.0)
 Performs non-intrusive, standards-based security posture checks:
-- TLS/SSL certificate validity, protocol version, and expiration
-- HTTP security headers (HSTS, CSP, XFO, XCTO, Referrer-Policy, Permissions-Policy)
-- Cookie security flags (HttpOnly, Secure, SameSite)
-- Email authentication DNS posture (SPF, DMARC, MX)
+- TLS/SSL certificate validity, protocol version, weak cipher, and expiration
+- HTTP-to-HTTPS redirect enforcement
+- HTTP security headers (HSTS max-age, CSP directive parser, XFO, XCTO, Referrer-Policy, Permissions-Policy, COOP/CORP)
+- Cookie security flags (HttpOnly, Secure, SameSite, SameSite=None without Secure)
+- Email authentication & certificate authority DNS posture (SPF, DMARC, MX, CAA)
 - RFC 9116 security.txt & robots.txt presence
-- Weighted 0-100 Security Score & A+..F Grade
+- Client-side HTML asset hygiene (Mixed Content, SRI, tabnabbing, insecure forms, outdated JS)
+- Weighted 0-100 Security Score, A+..F Grade & Rating Label
 """
 
 from __future__ import annotations
 
+import os
 import re
 import socket
 import ssl
+import sys
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
 import requests
 
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from config import config
+
 try:
     import dns.resolver  # type: ignore
     _HAS_DNS = True
 except ImportError:
     _HAS_DNS = False
+
+_WEAK_CIPHER_RE = re.compile(r"(RC4|DES|3DES|NULL|EXPORT|MD5)", re.I)
+
+
+def _build_headers(user_agent: str | None = None) -> dict[str, str]:
+    headers: dict[str, str] = {
+        "User-Agent": user_agent if user_agent is not None else config.get("user_agent", "BugHunterAI/2.0")
+    }
+    custom = config.get("custom_headers")
+    if isinstance(custom, dict):
+        for k, v in custom.items():
+            if user_agent is not None and str(k).lower() == "user-agent":
+                continue
+            headers[str(k)] = str(v)
+    return headers
 
 
 def _score_to_grade(score: int) -> str:
@@ -41,60 +65,259 @@ def _score_to_grade(score: int) -> str:
     return "F"
 
 
+def grade_to_rating_label(grade: str) -> str:
+    """Return a clear, doctor-ready posture rating label for a letter grade."""
+    mapping = {
+        "A+": "Strong Security Posture",
+        "A": "Strong Security Posture",
+        "B": "Good Security Posture (Minor Hardening Recommended)",
+        "C": "Fair Security Posture (Hardening Required)",
+        "D": "Weak Security Posture (Prompt Remediation Required)",
+        "F": "Critical Risk Posture (Immediate Remediation Required)",
+    }
+    return mapping.get((grade or "").upper(), "Critical Risk Posture (Immediate Remediation Required)")
+
+
+def _extract_tls_socket_details(ssock: ssl.SSLSocket, hostname: str, result: dict[str, Any]) -> None:
+    result["reachable"] = True
+    result["protocol"] = ssock.version()
+    cipher_info = ssock.cipher()
+    if cipher_info:
+        result["cipher"] = cipher_info[0]
+        if len(cipher_info) >= 3 and isinstance(cipher_info[2], int):
+            result["cipher_bits"] = cipher_info[2]
+
+    cert = ssock.getpeercert() or {}
+    if cert:
+        subject = dict(x[0] for x in cert.get("subject", []) if x)
+        issuer = dict(x[0] for x in cert.get("issuer", []) if x)
+        result["subject"] = subject.get("commonName") or hostname
+        result["issuer"] = issuer.get("organizationName") or issuer.get("commonName")
+        san = cert.get("subjectAltName") or []
+        result["san_count"] = len(san)
+
+        not_after = cert.get("notAfter")
+        if not_after:
+            exp_dt = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+            result["expires_at"] = exp_dt.strftime("%Y-%m-%d")
+            days_left = (exp_dt - datetime.now(timezone.utc)).days
+            result["days_remaining"] = days_left
+            if days_left < 0:
+                result["issues"].append((
+                    "HIGH",
+                    "TLS Certificate Expired",
+                    f"Certificate expired {abs(days_left)} days ago ({result['expires_at']}).",
+                    7.5,
+                ))
+            elif days_left <= 14:
+                result["issues"].append((
+                    "MEDIUM",
+                    "TLS Certificate Expiring Soon",
+                    f"Certificate expires critically soon in {days_left} days ({result['expires_at']}).",
+                    5.3,
+                ))
+            elif days_left <= 30:
+                result["issues"].append((
+                    "MEDIUM",
+                    "TLS Certificate Expiring Soon",
+                    f"Certificate expires in {days_left} days ({result['expires_at']}).",
+                    4.3,
+                ))
+
+
 def audit_tls_certificate(hostname: str, port: int = 443, timeout: float = 8.0) -> dict[str, Any]:
-    """Inspect TLS protocol, cipher, and certificate expiration for hostname:port."""
+    """Inspect TLS protocol, cipher strength, and certificate expiration for hostname:port."""
     result: dict[str, Any] = {
         "hostname": hostname,
         "port": port,
         "reachable": False,
         "protocol": None,
         "cipher": None,
+        "cipher_bits": None,
         "issuer": None,
         "subject": None,
+        "san_count": 0,
         "expires_at": None,
         "days_remaining": None,
+        "cert_verified": False,
         "issues": [],
     }
     ctx = ssl.create_default_context()
     try:
         with socket.create_connection((hostname, port), timeout=timeout) as sock:
             with ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
-                result["reachable"] = True
-                result["protocol"] = ssock.version()
-                cipher_info = ssock.cipher()
-                result["cipher"] = cipher_info[0] if cipher_info else None
-                cert = ssock.getpeercert() or {}
-                subject = dict(x[0] for x in cert.get("subject", []) if x)
-                issuer = dict(x[0] for x in cert.get("issuer", []) if x)
-                result["subject"] = subject.get("commonName") or hostname
-                result["issuer"] = issuer.get("organizationName") or issuer.get("commonName")
-
-                not_after = cert.get("notAfter")
-                if not_after:
-                    exp_dt = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
-                    result["expires_at"] = exp_dt.strftime("%Y-%m-%d")
-                    days_left = (exp_dt - datetime.now(timezone.utc)).days
-                    result["days_remaining"] = days_left
-                    if days_left < 0:
-                        result["issues"].append(("HIGH", "TLS Certificate Expired",
-                                                 f"Certificate expired {abs(days_left)} days ago ({result['expires_at']}).", 7.5))
-                    elif days_left <= 30:
-                        result["issues"].append(("MEDIUM", "TLS Certificate Expiring Soon",
-                                                 f"Certificate expires in {days_left} days ({result['expires_at']}).", 4.3))
-
-                if result["protocol"] in ("TLSv1", "TLSv1.1", "SSLv3", "SSLv2"):
-                    result["issues"].append(("HIGH", f"Deprecated TLS Protocol ({result['protocol']})",
-                                             f"Server negotiated legacy protocol {result['protocol']}. Upgrade to TLS 1.2+ / 1.3.", 7.4))
+                result["cert_verified"] = True
+                _extract_tls_socket_details(ssock, hostname, result)
     except ssl.SSLCertVerificationError as exc:
-        result["issues"].append(("HIGH", "TLS Certificate Verification Failed",
-                                 f"SSL verification error: {exc}", 7.4))
+        result["cert_verified"] = False
+        result["issues"].append((
+            "HIGH",
+            "TLS Certificate Verification Failed",
+            f"SSL verification error: {exc}",
+            7.4,
+        ))
+        # Read-only secondary inspection handshake to still inspect protocol & cipher on untrusted certs
+        try:
+            unverified_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            unverified_ctx.check_hostname = False
+            unverified_ctx.verify_mode = ssl.CERT_NONE
+            with socket.create_connection((hostname, port), timeout=timeout) as sock2:
+                with unverified_ctx.wrap_socket(sock2, server_hostname=hostname) as ssock2:
+                    _extract_tls_socket_details(ssock2, hostname, result)
+        except Exception:
+            pass
     except Exception as exc:
         result["error"] = str(exc)
+        return result
+
+    if result["protocol"] in ("TLSv1", "TLSv1.1", "SSLv3", "SSLv2"):
+        result["issues"].append((
+            "HIGH",
+            f"Deprecated TLS Protocol ({result['protocol']})",
+            f"Server negotiated legacy protocol {result['protocol']}. Upgrade to TLS 1.2+ / 1.3.",
+            7.4,
+        ))
+
+    cipher_name = result.get("cipher") or ""
+    cipher_bits = result.get("cipher_bits")
+    if (cipher_name and _WEAK_CIPHER_RE.search(cipher_name)) or (
+        isinstance(cipher_bits, int) and cipher_bits < 128
+    ):
+        result["issues"].append((
+            "HIGH",
+            f"Weak TLS Cipher ({cipher_name or 'unknown'})",
+            f"Server negotiated a weak cipher suite ({cipher_name}, {cipher_bits or '?'} bits). Disable legacy ciphers and prefer AEAD suites (AES-GCM / ChaCha20-Poly1305).",
+            7.4,
+        ))
+
     return result
 
 
-def audit_http_posture(target_url: str, timeout: float = 10.0, user_agent: str = "BugHunterAI/2.0") -> dict[str, Any]:
-    """Audit HTTP security headers, CSP quality, information disclosure, and cookie flags."""
+def check_https_redirect(hostname: str, timeout: float = 6.0) -> dict[str, Any]:
+    """Passively verify whether plain HTTP redirects to HTTPS."""
+    out: dict[str, Any] = {
+        "hostname": hostname,
+        "redirects_to_https": None,
+        "status_code": None,
+        "location": "",
+        "issues": [],
+    }
+    host_fmt = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    try:
+        resp = requests.get(
+            f"http://{host_fmt}",
+            timeout=timeout,
+            headers=_build_headers(),
+            allow_redirects=False,
+        )
+        out["status_code"] = resp.status_code
+        loc = resp.headers.get("Location", "")
+        out["location"] = loc
+        if resp.status_code == 200:
+            out["redirects_to_https"] = False
+            out["issues"].append((
+                "MEDIUM",
+                "No HTTP-to-HTTPS Redirect",
+                f"Plain HTTP on {hostname} responded HTTP 200 without redirecting clients to HTTPS.",
+                5.3,
+            ))
+        elif 300 <= resp.status_code < 400:
+            if loc.lower().startswith("https://"):
+                out["redirects_to_https"] = True
+            else:
+                out["redirects_to_https"] = False
+                out["issues"].append((
+                    "MEDIUM",
+                    "No HTTP-to-HTTPS Redirect",
+                    f"Plain HTTP on {hostname} redirected to `{loc}` instead of an HTTPS URL.",
+                    5.3,
+                ))
+    except Exception as exc:
+        out["error"] = str(exc)
+    return out
+
+
+def _analyze_csp(csp_value: str) -> list[tuple[str, str]]:
+    """Parse Content-Security-Policy directives and return (title, message) warnings."""
+    directives: dict[str, list[str]] = {}
+    for raw_part in csp_value.split(";"):
+        part = raw_part.strip()
+        if not part:
+            continue
+        tokens = part.split()
+        name = tokens[0].lower()
+        values = [t.lower() for t in tokens[1:]]
+        directives[name] = values
+
+    warnings: list[tuple[str, str]] = []
+    seen_titles: set[str] = set()
+
+    def _add(title: str, msg: str) -> None:
+        if title not in seen_titles:
+            seen_titles.add(title)
+            warnings.append((title, msg))
+
+    for d_name, tokens in directives.items():
+        for tok in tokens:
+            if tok == "*":
+                _add(
+                    "Weak CSP Directive (*)",
+                    f"CSP `{d_name}` contains standalone wildcard `*`, allowing arbitrary origins.",
+                )
+            elif tok == "'unsafe-inline'":
+                _add(
+                    "Weak CSP Directive ('unsafe-inline')",
+                    f"CSP `{d_name}` permits `'unsafe-inline'`, weakening inline script/style XSS protection.",
+                )
+            elif tok == "'unsafe-eval'":
+                _add(
+                    "Weak CSP Directive ('unsafe-eval')",
+                    f"CSP `{d_name}` permits `'unsafe-eval'`, enabling dynamic code evaluation.",
+                )
+
+    for d_name in ("script-src", "default-src"):
+        tokens = directives.get(d_name, [])
+        for tok in tokens:
+            if tok == "data:" or tok.startswith("data:"):
+                _add(
+                    f"Weak CSP Directive (data: in {d_name})",
+                    f"CSP `{d_name}` allows `data:` URIs, which can permit script injection.",
+                )
+            elif tok == "http:" or tok.startswith("http://"):
+                _add(
+                    f"Weak CSP Directive (http: in {d_name})",
+                    f"CSP `{d_name}` permits unencrypted `http:` sources.",
+                )
+
+    if "default-src" not in directives and "script-src" not in directives:
+        _add(
+            "Weak CSP Directive (Missing default-src)",
+            "CSP omits both `default-src` and `script-src`, leaving script loading unrestricted.",
+        )
+
+    obj_vals = directives.get("object-src")
+    if obj_vals is None or obj_vals != ["'none'"]:
+        _add(
+            "Weak CSP Directive (object-src)",
+            "CSP should set `object-src 'none'` to block legacy plugin execution.",
+        )
+
+    if "base-uri" not in directives:
+        _add(
+            "Weak CSP Directive (Missing base-uri)",
+            "CSP omits `base-uri`, leaving `<base>` tag injection unmitigated.",
+        )
+
+    return warnings
+
+
+def audit_http_posture(
+    target_url: str,
+    timeout: float = 10.0,
+    user_agent: str | None = None,
+    verify_ssl: bool | None = None,
+) -> dict[str, Any]:
+    """Audit HTTP security headers, HSTS/CSP quality, isolation headers, disclosure, and cookie flags."""
     out: dict[str, Any] = {
         "url": target_url,
         "status_code": None,
@@ -102,15 +325,20 @@ def audit_http_posture(target_url: str, timeout: float = 10.0, user_agent: str =
         "headers_present": {},
         "headers_missing": [],
         "csp_warnings": [],
+        "hsts_warnings": [],
         "cookie_issues": [],
         "server_leaks": {},
         "issues": [],
     }
+    eff_verify = config.get("verify_ssl", True) if verify_ssl is None else verify_ssl
+    req_headers = _build_headers(user_agent)
+
     try:
         resp = requests.get(
             target_url,
             timeout=timeout,
-            headers={"User-Agent": user_agent},
+            headers=req_headers,
+            verify=eff_verify,
             allow_redirects=True,
         )
         out["status_code"] = resp.status_code
@@ -143,14 +371,49 @@ def audit_http_posture(target_url: str, timeout: float = 10.0, user_agent: str =
             out["headers_missing"].append(label)
             out["issues"].append((sev, f"Missing Security Header: {label}", rec, cvss))
 
+    advisory_headers = [
+        ("cross-origin-opener-policy", "Cross-Origin-Opener-Policy",
+         "Consider setting Cross-Origin-Opener-Policy: same-origin for cross-origin process isolation."),
+        ("cross-origin-resource-policy", "Cross-Origin-Resource-Policy",
+         "Consider setting Cross-Origin-Resource-Policy: same-origin to prevent unauthorized cross-origin reads."),
+    ]
+    for key, label, rec in advisory_headers:
+        if key in hdrs:
+            out["headers_present"][label] = hdrs[key]
+        else:
+            out["issues"].append(("INFO", f"Missing Advisory Header: {label}", rec, 0.0))
+
+    # HSTS quality checks
+    hsts_val = hdrs.get("strict-transport-security", "")
+    if hsts_val:
+        m_age = re.search(r"max-age\s*=\s*(\d+)", hsts_val, re.I)
+        if not m_age or int(m_age.group(1)) < 31536000:
+            msg = (
+                f"HSTS header `{hsts_val}` has missing or short `max-age` (< 31536000 seconds / 1 year)."
+            )
+            out["hsts_warnings"].append(msg)
+            out["issues"].append(("LOW", "Weak HSTS Configuration (max-age)", msg, 3.1))
+        if "includesubdomains" not in hsts_val.lower():
+            out["issues"].append((
+                "INFO",
+                "HSTS Missing includeSubDomains",
+                "Consider adding `includeSubDomains` to Strict-Transport-Security after verifying subdomain HTTPS readiness.",
+                0.0,
+            ))
+
+    # CSP directive parser
     csp = hdrs.get("content-security-policy", "")
     if csp:
-        lower_csp = csp.lower()
-        for token in ("'unsafe-inline'", "'unsafe-eval'", "*"):
-            if token in lower_csp:
-                msg = f"CSP contains permissive directive `{token}`, weakening XSS protection."
-                out["csp_warnings"].append(msg)
-                out["issues"].append(("LOW", f"Weak CSP Directive ({token})", msg, 3.7))
+        for title, msg in _analyze_csp(csp):
+            out["csp_warnings"].append(msg)
+            out["issues"].append(("LOW", title, msg, 3.7))
+    elif "content-security-policy-report-only" in hdrs:
+        out["issues"].append((
+            "INFO",
+            "CSP in Report-Only Mode",
+            "Content-Security-Policy-Report-Only is configured, but an enforcing Content-Security-Policy header is absent.",
+            0.0,
+        ))
 
     for leak_hdr in ("server", "x-powered-by", "x-aspnet-version"):
         if leak_hdr in hdrs:
@@ -162,15 +425,22 @@ def audit_http_posture(target_url: str, timeout: float = 10.0, user_agent: str =
                 0.0,
             ))
 
+    is_https = urlparse(target_url).scheme == "https"
     for cookie in resp.cookies:
         missing_flags = []
-        if not cookie.secure and urlparse(target_url).scheme == "https":
+        if not cookie.secure and is_https:
             missing_flags.append("Secure")
         rest = {k.lower(): v for k, v in (cookie._rest or {}).items()}
         if "httponly" not in rest:
             missing_flags.append("HttpOnly")
         if "samesite" not in rest:
             missing_flags.append("SameSite")
+        else:
+            samesite_val = str(rest.get("samesite") or "").strip().lower()
+            if samesite_val == "none" and not cookie.secure:
+                desc = f"Cookie `{cookie.name}` sets `SameSite=None` without the `Secure` attribute."
+                out["cookie_issues"].append(desc)
+                out["issues"].append(("MEDIUM", f"SameSite=None Without Secure ({cookie.name})", desc, 4.3))
         if missing_flags:
             desc = f"Cookie `{cookie.name}` is missing flags: {', '.join(missing_flags)}."
             out["cookie_issues"].append(desc)
@@ -180,7 +450,7 @@ def audit_http_posture(target_url: str, timeout: float = 10.0, user_agent: str =
 
 
 def audit_email_security(domain: str) -> dict[str, Any]:
-    """Check SPF, DMARC, and MX records for email spoofing resilience."""
+    """Check SPF, DMARC, MX, and CAA records for email spoofing and CA authorization resilience."""
     root = domain.split(":")[0].lower()
     if root.startswith("www."):
         root = root[4:]
@@ -190,6 +460,7 @@ def audit_email_security(domain: str) -> dict[str, Any]:
         "mx": [],
         "spf": None,
         "dmarc": None,
+        "caa": [],
         "issues": [],
     }
     if not _HAS_DNS:
@@ -205,22 +476,49 @@ def audit_email_security(domain: str) -> dict[str, Any]:
     except Exception:
         pass
 
+    spf_records: list[str] = []
     try:
         txt_ans = resolver.resolve(root, "TXT")
         for r in txt_ans:
             txt = "".join(s.decode("utf-8", errors="ignore") if isinstance(s, bytes) else str(s) for s in r.strings)
             if txt.lower().startswith("v=spf1"):
-                out["spf"] = txt
-                break
+                spf_records.append(txt)
     except Exception:
         pass
 
-    if not out["spf"]:
-        out["issues"].append(("LOW", "Missing SPF Record",
-                             f"No SPF (`v=spf1`) TXT record found for {root}, increasing email spoofing risk.", 3.5))
-    elif "+all" in out["spf"].lower():
-        out["issues"].append(("MEDIUM", "Permissive SPF Policy (+all)",
-                             f"SPF record `{out['spf']}` uses `+all`, allowing any host to send mail.", 5.0))
+    if spf_records:
+        out["spf"] = spf_records[0]
+
+    if not spf_records:
+        out["issues"].append((
+            "LOW",
+            "Missing SPF Record",
+            f"No SPF (`v=spf1`) TXT record found for {root}, increasing email spoofing risk.",
+            3.5,
+        ))
+    else:
+        if len(spf_records) > 1:
+            out["issues"].append((
+                "MEDIUM",
+                "Multiple SPF Records (RFC 7208 Violation)",
+                f"Found {len(spf_records)} `v=spf1` records for {root}; RFC 7208 mandates at most one SPF record (multiple records cause PermError).",
+                5.0,
+            ))
+        spf_lower = out["spf"].lower()
+        if "+all" in spf_lower:
+            out["issues"].append((
+                "MEDIUM",
+                "Permissive SPF Policy (+all)",
+                f"SPF record `{out['spf']}` uses `+all`, allowing any host to send mail.",
+                5.0,
+            ))
+        elif "?all" in spf_lower or not re.search(r"(?:^|\s)[~\-?]all(?:\s|$)", spf_lower):
+            out["issues"].append((
+                "LOW",
+                "Weak or Incomplete SPF Policy",
+                f"SPF record `{out['spf']}` uses neutral `?all` or omits a terminal `~all`/`-all` mechanism.",
+                3.1,
+            ))
 
     try:
         dmarc_ans = resolver.resolve(f"_dmarc.{root}", "TXT")
@@ -233,21 +531,72 @@ def audit_email_security(domain: str) -> dict[str, Any]:
         pass
 
     if not out["dmarc"]:
-        out["issues"].append(("LOW", "Missing DMARC Record",
-                             f"No `_dmarc.{root}` record found to enforce SPF/DKIM alignment.", 3.5))
-    elif "p=none" in out["dmarc"].lower():
-        out["issues"].append(("INFO", "DMARC Policy in Monitor Mode (p=none)",
-                             f"DMARC record `{out['dmarc']}` uses `p=none`; consider `quarantine` or `reject`.", 0.0))
+        out["issues"].append((
+            "LOW",
+            "Missing DMARC Record",
+            f"No `_dmarc.{root}` record found to enforce SPF/DKIM alignment.",
+            3.5,
+        ))
+    else:
+        dmarc_lower = out["dmarc"].lower()
+        if re.search(r"(?:^|;\s*)p\s*=\s*none\b", dmarc_lower):
+            out["issues"].append((
+                "INFO",
+                "DMARC Policy in Monitor Mode (p=none)",
+                f"DMARC record `{out['dmarc']}` uses `p=none`; consider `quarantine` or `reject`.",
+                0.0,
+            ))
+        if re.search(r"(?:^|;\s*)sp\s*=\s*none\b", dmarc_lower):
+            out["issues"].append((
+                "INFO",
+                "DMARC Subdomain Policy in Monitor Mode (sp=none)",
+                f"DMARC record `{out['dmarc']}` uses `sp=none` for subdomains.",
+                0.0,
+            ))
+        if "rua=" not in dmarc_lower:
+            out["issues"].append((
+                "INFO",
+                "DMARC Missing Aggregate Reporting (rua=)",
+                f"DMARC record `{out['dmarc']}` does not specify a `rua=` aggregate reporting URI.",
+                0.0,
+            ))
+
+    try:
+        caa_ans = resolver.resolve(root, "CAA")
+        out["caa"] = [str(r) for r in caa_ans]
+    except Exception:
+        pass
+
+    if not out["caa"]:
+        out["issues"].append((
+            "INFO",
+            "Missing CAA DNS Record",
+            f"No CAA record found for {root} to restrict which Certificate Authorities may issue TLS certificates.",
+            0.0,
+        ))
 
     return out
 
 
-def audit_well_known(base_url: str, timeout: float = 6.0) -> dict[str, Any]:
+def audit_well_known(
+    base_url: str,
+    timeout: float = 6.0,
+    verify_ssl: bool | None = None,
+) -> dict[str, Any]:
     """Check presence of /.well-known/security.txt and /robots.txt."""
     out: dict[str, Any] = {"security_txt": False, "robots_txt": False, "issues": []}
+    eff_verify = config.get("verify_ssl", True) if verify_ssl is None else verify_ssl
+    req_headers = _build_headers()
+
     for path, key in (("/.well-known/security.txt", "security_txt"), ("/robots.txt", "robots_txt")):
         try:
-            r = requests.get(f"{base_url.rstrip('/')}{path}", timeout=timeout, allow_redirects=True)
+            r = requests.get(
+                f"{base_url.rstrip('/')}{path}",
+                timeout=timeout,
+                headers=req_headers,
+                verify=eff_verify,
+                allow_redirects=True,
+            )
             if r.status_code == 200 and len(r.text.strip()) > 0:
                 out[key] = True
         except Exception:
@@ -273,6 +622,16 @@ _OUTDATED_LIB_RULES = [
      "MEDIUM", 5.4, "AngularJS 1.x reached End-of-Life; migrate to a supported framework."),
     ("Lodash < 4.17.21", re.compile(r"lodash[-.](4\.(?:[0-9]|1[0-6])\.\d+|4\.17\.(?:[0-9]|1\d|20))(?:\.min)?\.js", re.I),
      "MEDIUM", 5.3, "Upgrade Lodash to >= 4.17.21 to fix prototype pollution CVEs."),
+    ("Moment.js (EOL)", re.compile(r"moment(?:[-.]([\d.]+))?(?:\.min)?\.js", re.I),
+     "LOW", 3.7, "Moment.js is in maintenance/EOL mode; migrate to Luxon, Day.js, or date-fns."),
+    ("Handlebars < 4.7.7", re.compile(r"handlebars[-.](4\.(?:[0-6]\.\d+|7\.[0-6]))(?:\.min)?\.js", re.I),
+     "MEDIUM", 6.1, "Upgrade Handlebars to >= 4.7.7 to fix prototype pollution and template CVEs."),
+    ("Underscore < 1.13.6", re.compile(r"underscore[-.](1\.(?:[0-9]|1[0-2])\.\d+|1\.13\.[0-5])(?:\.min)?\.js", re.I),
+     "MEDIUM", 5.3, "Upgrade Underscore.js to >= 1.13.6 to address arbitrary code/template issues."),
+    ("Axios < 1.6.0", re.compile(r"axios[-.](0\.\d+\.\d+|1\.[0-5]\.\d+)(?:\.min)?\.js", re.I),
+     "MEDIUM", 5.3, "Upgrade Axios to >= 1.6.0+ to remediate CSRF/SSRF advisory CVEs."),
+    ("jQuery UI < 1.13.0", re.compile(r"jquery-ui[-.](1\.(?:[0-9]|1[0-2])\.\d+)(?:\.min)?\.js", re.I),
+     "MEDIUM", 6.1, "Upgrade jQuery UI to >= 1.13.2 to fix known XSS vulnerabilities."),
 ]
 
 
@@ -352,7 +711,7 @@ def audit_html_assets(html_body: str, target_url: str) -> dict[str, Any]:
     for label, pattern, sev, cvss, rec in _OUTDATED_LIB_RULES:
         m = pattern.search(html_body)
         if m:
-            ver = m.group(1) if m.lastindex else "detected"
+            ver = m.group(1) if m.lastindex and m.group(1) else "detected"
             out["outdated_libs"].append(f"{label} ({ver})")
             out["issues"].append((
                 sev,
@@ -369,25 +728,39 @@ def compute_security_score(
     http_posture: dict[str, Any],
     email_posture: dict[str, Any],
     findings: list[dict[str, Any]] | None = None,
+    html_assets: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute a 0-100 Security Posture Score and A+..F letter grade."""
+    """Compute a 0-100 Security Posture Score, A+..F letter grade, and rating label."""
     score = 100
 
     # TLS deductions
     for sev, *_ in tls.get("issues", []):
         score -= {"HIGH": 20, "MEDIUM": 10, "LOW": 5}.get(sev, 0)
 
-    # HTTP headers & cookies deductions
+    # HTTP headers, CSP, HSTS, & cookies deductions
     missing_count = len(http_posture.get("headers_missing", []))
     score -= min(24, missing_count * 4)
     score -= min(10, len(http_posture.get("csp_warnings", [])) * 4)
     score -= min(10, len(http_posture.get("cookie_issues", [])) * 3)
+    score -= min(6, len(http_posture.get("hsts_warnings", [])) * 3)
 
     # Email posture deductions
     for sev, *_ in email_posture.get("issues", []):
         score -= {"MEDIUM": 8, "LOW": 4}.get(sev, 0)
 
-    # Active scan findings deductions (avoid double-counting posture findings)
+    # Client-side HTML asset deductions (optional; None keeps 4-arg compatibility)
+    if html_assets is not None:
+        if html_assets.get("mixed_content"):
+            score -= 6
+        if html_assets.get("insecure_forms"):
+            score -= 8
+        if html_assets.get("missing_sri"):
+            score -= 3
+        outdated = html_assets.get("outdated_libs") or []
+        if outdated:
+            score -= min(12, len(outdated) * 4)
+
+    # Additional scan findings deductions (avoid double-counting posture findings)
     if findings:
         for f in findings:
             if f.get("vuln_type") == "Security Posture":
@@ -396,15 +769,18 @@ def compute_security_score(
             score -= {"CRITICAL": 20, "HIGH": 12, "MEDIUM": 6, "LOW": 2}.get(sev, 0)
 
     score = max(0, min(100, score))
+    grade = _score_to_grade(score)
     return {
         "score": score,
-        "grade": _score_to_grade(score),
+        "grade": grade,
+        "rating_label": grade_to_rating_label(grade),
         "tls_protocol": tls.get("protocol"),
         "tls_days_remaining": tls.get("days_remaining"),
         "headers_present_count": len(http_posture.get("headers_present", {})),
         "headers_missing_count": missing_count,
         "spf_present": bool(email_posture.get("spf")),
         "dmarc_present": bool(email_posture.get("dmarc")),
+        "caa_present": bool(email_posture.get("caa")),
     }
 
 
@@ -415,15 +791,29 @@ def run_posture_audit(target_url: str, timeout: float = 10.0) -> dict[str, Any]:
     port = parsed.port or 443
     base_url = f"{parsed.scheme or 'https'}://{parsed.netloc or hostname}"
 
-    tls = audit_tls_certificate(hostname, port=port, timeout=min(timeout, 8.0)) if parsed.scheme == "https" else {"issues": []}
+    tls = (
+        audit_tls_certificate(hostname, port=port, timeout=min(timeout, 8.0))
+        if parsed.scheme == "https"
+        else {"issues": []}
+    )
+    https_redirect = (
+        check_https_redirect(hostname, timeout=min(timeout, 6.0))
+        if parsed.scheme == "https"
+        else {"issues": []}
+    )
     http_posture = audit_http_posture(target_url, timeout=timeout)
     html_assets = audit_html_assets(http_posture.pop("html_body", ""), target_url)
     email_posture = audit_email_security(hostname)
     well_known = audit_well_known(base_url, timeout=min(timeout, 6.0))
-    scorecard = compute_security_score(tls, http_posture, email_posture)
+    scorecard = compute_security_score(
+        tls,
+        http_posture,
+        email_posture,
+        html_assets=html_assets,
+    )
 
     findings: list[dict[str, Any]] = []
-    for section in (tls, http_posture, html_assets, email_posture, well_known):
+    for section in (tls, https_redirect, http_posture, html_assets, email_posture, well_known):
         for sev, title, desc, cvss in section.get("issues", []):
             findings.append({
                 "vuln_type": "Security Posture",
@@ -438,6 +828,7 @@ def run_posture_audit(target_url: str, timeout: float = 10.0) -> dict[str, Any]:
 
     return {
         "tls": tls,
+        "https_redirect": https_redirect,
         "http_posture": http_posture,
         "html_assets": html_assets,
         "email_posture": email_posture,
