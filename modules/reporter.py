@@ -115,34 +115,39 @@ def generate_markdown(findings: list[dict], target: str, session_notes: str = ""
 
 # ── HackerOne Format ───────────────────────────────────────────────────────────
 
+def _split_target_url(raw_url: str) -> tuple[str, str]:
+    """Parse a URL or host/path string into (netloc, path_and_query)."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return "", "/"
+    if s.startswith("//"):
+        parsed = urlsplit(f"https:{s}")
+    elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", s):
+        parsed = urlsplit(s)
+    elif s.startswith(("/", "?", "#")):
+        parsed = urlsplit(s)
+    else:
+        parsed = urlsplit(f"https://{s}")
+    path = parsed.path or "/"
+    if not path.startswith("/"):
+        path = f"/{path}"
+    path_and_query = path + (f"?{parsed.query}" if parsed.query else "")
+    return parsed.netloc, path_and_query
+
+
 def generate_hackerone(finding: dict, target: str) -> str:
     """Generate a single HackerOne-style report for one finding."""
     sev = finding.get("severity", "MEDIUM").lower()
     cvss = finding.get("cvss_score", finding.get("cvss", "N/A"))
     vuln_type = finding.get("vuln_type", "Vulnerability")
-    url = finding.get("url") or target
+    url = str(finding.get("url") or "").strip() or str(target or "").strip()
     param = finding.get("parameter", "N/A")
     payload = finding.get("payload", "N/A")
     evidence = finding.get("evidence", finding.get("description", ""))
 
-    url_str = str(url or "").strip()
-    if url_str.startswith("/"):
-        parsed = urlsplit(url_str)
-        target_str = str(target or "").strip()
-        target_parsed = (
-            urlsplit(target_str if "://" in target_str else f"https://{target_str}")
-            if target_str
-            else None
-        )
-        host = target_parsed.netloc if target_parsed and target_parsed.netloc else ""
-    elif url_str:
-        parsed = urlsplit(url_str if "://" in url_str else f"https://{url_str}")
-        host = parsed.netloc
-    else:
-        parsed = urlsplit("")
-        host = ""
-
-    path_and_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    host, path_and_query = _split_target_url(url)
+    if not host and target:
+        host, _ = _split_target_url(target)
 
     return f"""# {finding.get('title', vuln_type)}
 

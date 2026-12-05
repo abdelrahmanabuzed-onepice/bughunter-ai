@@ -361,6 +361,41 @@ def test_reporter_generate_hackerone_parses_full_url_and_edge_cases():
     assert "GET /v2?k=v HTTP/1.1" in fallback_target
     assert "Host: api.example.com:9000" in fallback_target
 
+    proto_relative = reporter.generate_hackerone(
+        {"vuln_type": "Cross-Site Scripting (XSS)", "url": "//cdn.example.com/app.js?v=1"},
+        target="https://example.com",
+    )
+    assert "GET /app.js?v=1 HTTP/1.1" in proto_relative
+    assert "Host: cdn.example.com" in proto_relative
+
+    schemeless_with_url_query = reporter.generate_hackerone(
+        {"vuln_type": "Open Redirect", "url": "example.com/search?next=https://evil.com"},
+        target="https://example.com",
+    )
+    assert "GET /search?next=https://evil.com HTTP/1.1" in schemeless_with_url_query
+    assert "Host: example.com" in schemeless_with_url_query
+
+    query_only = reporter.generate_hackerone(
+        {"vuln_type": "Open Redirect", "url": "?next=https://evil.com"},
+        target="https://example.com:8443",
+    )
+    assert "GET /?next=https://evil.com HTTP/1.1" in query_only
+    assert "Host: example.com:8443" in query_only
+
+    whitespace_url = reporter.generate_hackerone(
+        {"vuln_type": "SQL Injection", "url": "   "},
+        target="https://example.com:8443/home?a=1",
+    )
+    assert "GET /home?a=1 HTTP/1.1" in whitespace_url
+    assert "Host: example.com:8443" in whitespace_url
+
+    ipv6_url = reporter.generate_hackerone(
+        {"vuln_type": "SSRF", "url": "https://[::1]:8080/api?x=1"},
+        target="https://[::1]:8080",
+    )
+    assert "GET /api?x=1 HTTP/1.1" in ipv6_url
+    assert "Host: [::1]:8080" in ipv6_url
+
 
 # ── AI Engine Routing & Ollama Status (Mocked) ─────────────────────────────────
 
