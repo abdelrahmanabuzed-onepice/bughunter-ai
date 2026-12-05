@@ -11,6 +11,7 @@ import re
 import html
 import json
 from datetime import datetime
+from urllib.parse import urlsplit
 
 SEVERITY_COLORS = {
     "CRITICAL": "#EF4444",
@@ -119,10 +120,29 @@ def generate_hackerone(finding: dict, target: str) -> str:
     sev = finding.get("severity", "MEDIUM").lower()
     cvss = finding.get("cvss_score", finding.get("cvss", "N/A"))
     vuln_type = finding.get("vuln_type", "Vulnerability")
-    url = finding.get("url", target)
+    url = finding.get("url") or target
     param = finding.get("parameter", "N/A")
     payload = finding.get("payload", "N/A")
     evidence = finding.get("evidence", finding.get("description", ""))
+
+    url_str = str(url or "").strip()
+    if url_str.startswith("/"):
+        parsed = urlsplit(url_str)
+        target_str = str(target or "").strip()
+        target_parsed = (
+            urlsplit(target_str if "://" in target_str else f"https://{target_str}")
+            if target_str
+            else None
+        )
+        host = target_parsed.netloc if target_parsed and target_parsed.netloc else ""
+    elif url_str:
+        parsed = urlsplit(url_str if "://" in url_str else f"https://{url_str}")
+        host = parsed.netloc
+    else:
+        parsed = urlsplit("")
+        host = ""
+
+    path_and_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
 
     return f"""# {finding.get('title', vuln_type)}
 
@@ -148,8 +168,8 @@ A {vuln_type} vulnerability was discovered at `{url}` in the `{param}` parameter
 ## Proof of Concept
 **Request:**
 ```http
-GET {url.replace('https://', '').replace('http://', '').split('/')[0] + url[url.find('/'):]} HTTP/1.1
-Host: {url.replace('https://', '').replace('http://', '').split('/')[0]}
+GET {path_and_query} HTTP/1.1
+Host: {host}
 User-Agent: Mozilla/5.0
 
 ```

@@ -316,6 +316,52 @@ def test_reporter_export_writes_html_md_json_and_platform_templates(tmp_path):
     assert data["security_headers"]["grade"] == "D"
 
 
+def test_reporter_generate_hackerone_parses_full_url_and_edge_cases():
+    full_finding = {
+        "vuln_type": "Cross-Site Scripting (XSS)",
+        "severity": "HIGH",
+        "title": "Reflected XSS in search",
+        "url": "https://app.example.com:8443/api/v1/search?q=test&sort=asc#top",
+        "parameter": "q",
+        "payload": "<script>alert(1)</script>",
+        "evidence": "Payload reflected unescaped",
+        "cvss_score": 7.4,
+    }
+    report = reporter.generate_hackerone(full_finding, target="https://app.example.com:8443")
+    assert "GET /api/v1/search?q=test&sort=asc HTTP/1.1" in report
+    assert "Host: app.example.com:8443" in report
+    assert "GET app.example.com" not in report
+    assert "//app.example.com:8443" not in report.split("User-Agent:")[0].split("```http")[1]
+
+    root_no_path = reporter.generate_hackerone(
+        {"vuln_type": "Missing Security Headers", "url": "http://localhost:8000"},
+        target="http://localhost:8000",
+    )
+    assert "GET / HTTP/1.1" in root_no_path
+    assert "Host: localhost:8000" in root_no_path
+
+    root_with_query = reporter.generate_hackerone(
+        {"vuln_type": "Open Redirect", "url": "https://example.com?next=https://evil.com"},
+        target="https://example.com",
+    )
+    assert "GET /?next=https://evil.com HTTP/1.1" in root_with_query
+    assert "Host: example.com" in root_with_query
+
+    relative_url = reporter.generate_hackerone(
+        {"vuln_type": "SQL Injection", "url": "/items?id=42"},
+        target="https://shop.example.com:9443",
+    )
+    assert "GET /items?id=42 HTTP/1.1" in relative_url
+    assert "Host: shop.example.com:9443" in relative_url
+
+    fallback_target = reporter.generate_hackerone(
+        {"vuln_type": "SQL Injection"},
+        target="http://api.example.com:9000/v2?k=v",
+    )
+    assert "GET /v2?k=v HTTP/1.1" in fallback_target
+    assert "Host: api.example.com:9000" in fallback_target
+
+
 # ── AI Engine Routing & Ollama Status (Mocked) ─────────────────────────────────
 
 
