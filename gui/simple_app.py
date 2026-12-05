@@ -380,6 +380,21 @@ class BugHunterSimple(ctk.CTk):
             self._flash_entry()
             return
 
+        try:
+            pipeline = HuntPipeline(
+                target=target,
+                output_dir=self.output_base,
+                on_phase=self._on_phase,
+                on_log=self._on_log,
+                on_finding=self._on_finding,
+                on_done=self._on_done,
+            )
+        except ValueError as exc:
+            self._flash_entry()
+            self.log(f"Invalid target: {exc}", "warning")
+            self._set_status("Invalid target — enter a domain or http(s) URL")
+            return
+
         # Reset UI
         self._reset_ui()
         self.is_hunting = True
@@ -393,17 +408,9 @@ class BugHunterSimple(ctk.CTk):
         # Hide placeholder
         self.findings_placeholder.pack_forget()
 
-        self.log(f"Starting hunt on: {target}", "info")
+        self.log(f"Starting hunt on: {pipeline.target_url}", "info")
 
-        self.pipeline = HuntPipeline(
-            target=target,
-            output_dir=self.output_base,
-            on_phase=self._on_phase,
-            on_log=self._on_log,
-            on_finding=self._on_finding,
-            on_done=self._on_done,
-        )
-
+        self.pipeline = pipeline
         self.hunt_thread = threading.Thread(target=self.pipeline.start, daemon=True)
         self.hunt_thread.start()
 

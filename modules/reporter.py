@@ -4,8 +4,11 @@ Supports: HackerOne, Bugcrowd, Intigriti, Synack, Generic formats
 Properly HTML-escapes all payload content so XSS payloads don't execute in the report.
 """
 
+from __future__ import annotations
+
 import os
 import html
+import json
 from datetime import datetime
 
 SEVERITY_COLORS = {
@@ -275,9 +278,48 @@ def generate_intigriti(finding: dict, target: str) -> str:
 """
 
 
+def generate_json_report(
+    findings: list[dict],
+    target: str,
+    session_notes: str = "",
+    security_headers: dict | None = None,
+) -> dict:
+    """Build a structured JSON-serializable report summary + deduplicated findings."""
+    clean_findings = deduplicate_findings(sort_findings(findings))
+    severity_counts = {}
+    for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
+        count = sum(1 for f in clean_findings if f.get("severity", "INFO") == sev)
+        if count:
+            severity_counts[sev] = count
+
+    report = {
+        "target": target,
+        "generated_at": datetime.now().isoformat(),
+        "total_findings": len(clean_findings),
+        "severity_counts": severity_counts,
+        "findings": clean_findings,
+    }
+    if session_notes:
+        report["session_notes"] = session_notes
+    if security_headers:
+        report["security_headers"] = {
+            "grade": security_headers.get("grade", "N/A"),
+            "score": security_headers.get("score", 0),
+            "present": security_headers.get("present", []),
+            "missing": security_headers.get("missing", []),
+            "summary": security_headers.get("summary", ""),
+        }
+    return report
+
+
 # ── Full HTML Report ───────────────────────────────────────────────────────────
 
-def generate_html(findings: list[dict], target: str, session_notes: str = "") -> str:
+def generate_html(
+    findings: list[dict],
+    target: str,
+    session_notes: str = "",
+    security_headers: dict | None = None,
+) -> str:
     """Generate a safe, beautiful HTML bug bounty report. All payloads are HTML-escaped."""
     findings = deduplicate_findings(sort_findings(findings))
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -360,6 +402,37 @@ def generate_html(findings: list[dict], target: str, session_notes: str = "") ->
         f'{counts.get(s,0)}</div><div class="stat-label">{s}</div></div>'
         for s in ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
     )
+
+    sec_header_panel = ""
+    if security_headers:
+        grade = esc(security_headers.get("grade", "N/A"))
+        score = esc(str(security_headers.get("score", 0)))
+        summary_text = esc(security_headers.get("summary", ""))
+        present_badges = "".join(
+            f'<span class="hdr-badge hdr-present">✓ {esc(h)}</span>'
+            for h in security_headers.get("present", [])
+        ) or '<span class="muted-note">None detected</span>'
+        missing_badges = "".join(
+            f'<span class="hdr-badge hdr-missing">✗ {esc(h)}</span>'
+            for h in security_headers.get("missing", [])
+        ) or '<span class="muted-note">None missing</span>'
+        sec_header_panel = f"""
+<div class="panel">
+  <div class="panel-title">Security Header Grade &mdash; {grade} ({score}%)</div>
+  <p class="evidence-text" style="margin-bottom:.9rem">{summary_text}</p>
+  <div class="finding-grid-2">
+    <div><div class="panel-title" style="margin-bottom:.5rem">Present</div><div class="hdr-list">{present_badges}</div></div>
+    <div><div class="panel-title" style="margin-bottom:.5rem">Missing</div><div class="hdr-list">{missing_badges}</div></div>
+  </div>
+</div>"""
+
+    notes_panel = ""
+    if session_notes:
+        notes_panel = f"""
+<div class="panel">
+  <div class="panel-title">Session Notes</div>
+  <p class="evidence-text">{esc(session_notes)}</p>
+</div>"""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -452,6 +525,12 @@ def generate_html(findings: list[dict], target: str, session_notes: str = "") ->
   }}
   .toc a:hover{{border-color:var(--accent);color:var(--accent)}}
 
+  .hdr-list{{display:flex;flex-wrap:wrap;gap:.4rem}}
+  .hdr-badge{{padding:.25rem .6rem;border-radius:6px;font-size:.78rem;font-family:'JetBrains Mono',monospace;border:1px solid var(--border)}}
+  .hdr-present{{color:var(--green);background:rgba(16,185,129,.12);border-color:rgba(16,185,129,.35)}}
+  .hdr-missing{{color:var(--red);background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.35)}}
+  .muted-note{{color:var(--muted);font-size:.85rem}}
+
   footer{{text-align:center;color:var(--muted);font-size:.8rem;margin-top:3rem;
     padding-top:1rem;border-top:1px solid var(--border)}}
 
@@ -473,7 +552,8 @@ def generate_html(findings: list[dict], target: str, session_notes: str = "") ->
 </div>
 
 <div class="stats-grid">{stat_cards}</div>
-
+{sec_header_panel}
+{notes_panel}
 <div class="panel">
   <div class="panel-title">Severity Distribution</div>
   {summary_html}
@@ -500,25 +580,40 @@ def generate_html(findings: list[dict], target: str, session_notes: str = "") ->
 
 # ── Export Functions ───────────────────────────────────────────────────────────
 
-def export_report(findings: list[dict], target: str, output_dir: str,
-                  session_notes: str = "", fmt: str = "html") -> dict:
+def export_report(
+    findings: list[dict],
+    target: str,
+    output_dir: str,
+    session_notes: str = "",
+    fmt: str = "html",
+    security_headers: dict | None = None,
+) -> dict:
     os.makedirs(output_dir, exist_ok=True)
     slug = target.replace("https://","").replace("http://","").replace("/","_").replace(".","_")
     ts = datetime.now().strftime("%Y%m%d_%H%M")
 
     paths = {}
 
-    # Always generate HTML + Markdown
+    # Always generate HTML + Markdown + JSON
     md_path   = os.path.join(output_dir, f"report_{slug}_{ts}.md")
     html_path = os.path.join(output_dir, f"report_{slug}_{ts}.html")
+    json_path = os.path.join(output_dir, f"report_{slug}_{ts}.json")
 
     with open(md_path, "w", encoding="utf-8") as f:
         f.write(generate_markdown(findings, target, session_notes))
     with open(html_path, "w", encoding="utf-8") as f:
-        f.write(generate_html(findings, target, session_notes))
+        f.write(generate_html(findings, target, session_notes, security_headers=security_headers))
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(
+            generate_json_report(findings, target, session_notes, security_headers=security_headers),
+            f,
+            indent=2,
+            default=str,
+        )
 
     paths["markdown"] = md_path
     paths["html"] = html_path
+    paths["json"] = json_path
 
     # Generate platform-specific reports for top 10 findings
     top_findings = deduplicate_findings(sort_findings(findings))[:10]

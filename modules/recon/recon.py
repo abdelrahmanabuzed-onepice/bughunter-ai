@@ -3,9 +3,17 @@ Recon Module — DNS, Subdomains, crt.sh, Wayback Machine, Headers, WHOIS
 100% Free — no API keys needed.
 """
 
+from __future__ import annotations
+
 import requests
-import dns.resolver
-import whois
+try:
+    import dns.resolver
+except ImportError:
+    dns = None
+try:
+    import whois
+except ImportError:
+    whois = None
 import json
 import re
 import sys, os
@@ -42,6 +50,8 @@ COMMON_SUBDOMAINS = [
 
 def enumerate_subdomains_dns(domain: str, callback=None) -> list[dict]:
     """Brute-force subdomains via DNS resolution."""
+    if dns is None:
+        return []
     found = []
     for sub in COMMON_SUBDOMAINS:
         fqdn = f"{sub}.{domain}"
@@ -144,6 +154,8 @@ def wayback_interesting_urls(domain: str) -> dict:
 def get_dns_records(domain: str) -> dict:
     """Retrieve all DNS record types for a domain."""
     records = {}
+    if dns is None:
+        return {rtype: [] for rtype in ["A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA"]}
     for rtype in ["A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA"]:
         try:
             answers = dns.resolver.resolve(domain, rtype)
@@ -168,12 +180,15 @@ def fingerprint_headers(url: str) -> dict:
             allow_redirects=True
         )
         h = dict(resp.headers)
+        sec_headers = grade_security_headers(h)
+        cors_info = analyze_cors_headers(h, request_origin=HEADERS.get("Origin", ""))
         findings = {
             "status_code": resp.status_code,
             "final_url": resp.url,
             "headers": h,
             "tech_stack": _detect_tech(h, resp.text[:2000]),
-            "security_headers": _check_security_headers(h),
+            "security_headers": sec_headers,
+            "cors": cors_info,
             "server": h.get("Server", h.get("server", "Hidden")),
             "cookies": _analyze_cookies(resp.cookies),
         }
@@ -200,19 +215,103 @@ def _detect_tech(headers: dict, body: str) -> list[str]:
     return tech
 
 
-def _check_security_headers(headers: dict) -> dict:
-    h = {k.lower(): v for k, v in headers.items()}
-    checks = {
-        "X-Frame-Options": "x-frame-options" in h,
-        "X-XSS-Protection": "x-xss-protection" in h,
-        "X-Content-Type-Options": "x-content-type-options" in h,
-        "Strict-Transport-Security": "strict-transport-security" in h,
-        "Content-Security-Policy": "content-security-policy" in h,
-        "Referrer-Policy": "referrer-policy" in h,
-        "Permissions-Policy": "permissions-policy" in h,
+SECURITY_HEADER_NAMES = [
+    "X-Frame-Options",
+    "X-XSS-Protection",
+    "X-Content-Type-Options",
+    "Strict-Transport-Security",
+    "Content-Security-Policy",
+    "Referrer-Policy",
+    "Permissions-Policy",
+]
+
+
+def grade_security_headers(headers: dict) -> dict:
+    """Evaluate HTTP security headers and compute a percentage score and letter grade."""
+    h = {k.lower(): v for k, v in (headers or {}).items()}
+    present = [name for name in SECURITY_HEADER_NAMES if name.lower() in h]
+    missing = [name for name in SECURITY_HEADER_NAMES if name.lower() not in h]
+    total = len(SECURITY_HEADER_NAMES)
+    score = round((len(present) / total) * 100) if total else 0
+
+    if len(present) == total:
+        grade = "A+"
+    elif len(present) >= 6:
+        grade = "A"
+    elif len(present) >= 5:
+        grade = "B"
+    elif len(present) >= 3:
+        grade = "C"
+    elif len(present) >= 1:
+        grade = "D"
+    else:
+        grade = "F"
+
+    return {
+        "present": present,
+        "missing": missing,
+        "total": total,
+        "score": score,
+        "grade": grade,
+        "summary": f"{len(present)}/{total} security headers configured (Grade {grade}, {score}%)",
     }
-    missing = [k for k, v in checks.items() if not v]
-    return {"present": [k for k, v in checks.items() if v], "missing": missing}
+
+
+def _check_security_headers(headers: dict) -> dict:
+    return grade_security_headers(headers)
+
+
+def analyze_cors_headers(headers: dict, request_origin: str = "") -> dict:
+    """Analyze CORS response headers for wildcard/credential or reflected-origin misconfigurations."""
+    h = {k.lower(): str(v).strip() for k, v in (headers or {}).items()}
+    acao = h.get("access-control-allow-origin", "")
+    acac = h.get("access-control-allow-credentials", "").lower()
+    creds_allowed = acac == "true"
+
+    if not acao:
+        return {
+            "vulnerable": False,
+            "severity": "INFO",
+            "issue": "No CORS headers exposed",
+            "acao": "",
+            "acac": acac,
+        }
+
+    if acao == "*" and creds_allowed:
+        return {
+            "vulnerable": True,
+            "severity": "HIGH",
+            "issue": "Wildcard Access-Control-Allow-Origin (*) combined with Allow-Credentials: true",
+            "acao": acao,
+            "acac": acac,
+        }
+
+    if request_origin and acao == request_origin:
+        sev = "HIGH" if creds_allowed else "MEDIUM"
+        return {
+            "vulnerable": True,
+            "severity": sev,
+            "issue": f"Untrusted Origin ({request_origin}) reflected in Access-Control-Allow-Origin",
+            "acao": acao,
+            "acac": acac,
+        }
+
+    if acao == "*":
+        return {
+            "vulnerable": False,
+            "severity": "INFO",
+            "issue": "Permissive wildcard Access-Control-Allow-Origin (*) without credentials",
+            "acao": acao,
+            "acac": acac,
+        }
+
+    return {
+        "vulnerable": False,
+        "severity": "INFO",
+        "issue": f"Restricted CORS origin: {acao}",
+        "acao": acao,
+        "acac": acac,
+    }
 
 
 def _analyze_cookies(cookies) -> list[dict]:
@@ -231,6 +330,8 @@ def _analyze_cookies(cookies) -> list[dict]:
 
 def whois_lookup(domain: str) -> dict:
     """Perform a WHOIS lookup on a domain."""
+    if whois is None:
+        return {"error": "python-whois not installed"}
     try:
         w = whois.whois(domain)
         return {

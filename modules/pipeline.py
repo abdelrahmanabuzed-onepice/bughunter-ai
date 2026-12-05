@@ -4,13 +4,15 @@ Given a domain, runs: Recon → Exploit Search → Vuln Scan → AI Analysis →
 Creates a dedicated output folder for every target.
 """
 
+from __future__ import annotations
+
 import os
 import sys
 import time
 import json
 import threading
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from config import config
@@ -28,6 +30,44 @@ PHASES = [
 ]
 
 
+def normalize_target(target: str) -> dict:
+    """Normalize a domain or URL into canonical target_url, base_url, domain, scheme, and slug."""
+    raw = (target or "").strip()
+    if not raw:
+        raise ValueError("Target domain or URL cannot be empty.")
+
+    if "://" not in raw:
+        raw = f"https://{raw}"
+
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "https").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme '{scheme}'. Use http or https.")
+
+    netloc = parsed.netloc.strip().lower()
+    if not netloc:
+        raise ValueError(f"Invalid target URL '{target}': missing host.")
+
+    # Reject spaces or bare host-less strings
+    if any(ch.isspace() for ch in netloc):
+        raise ValueError(f"Invalid target host '{netloc}'.")
+
+    path = parsed.path or ""
+    normalized_url = urlunparse((scheme, netloc, path, "", parsed.query, ""))
+    if path == "" and normalized_url.endswith("/"):
+        normalized_url = normalized_url[:-1]
+
+    base_url = f"{scheme}://{netloc}"
+    slug = netloc.replace(".", "_").replace(":", "_")
+    return {
+        "target_url": normalized_url,
+        "base_url": base_url,
+        "domain": netloc,
+        "scheme": scheme,
+        "slug": slug,
+    }
+
+
 class HuntPipeline:
     """
     Fully automated hunt pipeline.
@@ -40,18 +80,14 @@ class HuntPipeline:
 
     def __init__(self, target: str, output_dir: str,
                  on_phase=None, on_log=None, on_finding=None, on_done=None):
-        # Normalize target
-        if not target.startswith("http"):
-            target = f"https://{target}"
-        self.target_url = target
-        parsed = urlparse(target)
-        self.domain = parsed.netloc or parsed.path.split("/")[0]
-        self.base_url = f"{parsed.scheme}://{self.domain}"
+        norm = normalize_target(target)
+        self.target_url = norm["target_url"]
+        self.domain = norm["domain"]
+        self.base_url = norm["base_url"]
 
         # Output folder: reports/<domain>_<date>/
-        slug = self.domain.replace(".", "_")
         ts = datetime.now().strftime("%Y%m%d_%H%M")
-        self.out_dir = os.path.join(output_dir, f"{slug}_{ts}")
+        self.out_dir = os.path.join(output_dir, f"{norm['slug']}_{ts}")
         os.makedirs(self.out_dir, exist_ok=True)
 
         # Callbacks
@@ -66,6 +102,7 @@ class HuntPipeline:
         self.subdomains = []
         self.urls_to_scan = []
         self.tech_stack = []
+        self.security_headers = None
         self.stop_flag = False
 
     # ── Public API ─────────────────────────────────────────────────────────────
@@ -144,9 +181,24 @@ class HuntPipeline:
                 self.tech_stack = hfp.get("tech_stack", [])
                 recon_data["headers"] = hfp
                 recon_data["tech_stack"] = self.tech_stack
-                missing_hdrs = hfp.get("security_headers", {}).get("missing", [])
+                sec_hdrs = hfp.get("security_headers", {})
+                self.security_headers = sec_hdrs
+                missing_hdrs = sec_hdrs.get("missing", [])
 
                 self.on_log(f"Server: {hfp.get('server','?')} | Tech: {', '.join(self.tech_stack) or 'Unknown'}", "info")
+                if sec_hdrs.get("summary"):
+                    self.on_log(f"Headers: {sec_hdrs['summary']}", "info")
+
+                cors_info = hfp.get("cors", {})
+                if cors_info.get("vulnerable"):
+                    self._make_finding(
+                        vuln_type="CORS Misconfiguration",
+                        severity=cors_info.get("severity", "HIGH"),
+                        title=f"CORS Misconfiguration ({cors_info.get('acao', '')})",
+                        description=cors_info.get("issue", "Insecure CORS configuration detected."),
+                        url=self.target_url,
+                        cvss=7.4 if cors_info.get("severity") == "HIGH" else 5.3,
+                    )
 
                 # Missing security headers = finding
                 if missing_hdrs:
@@ -465,7 +517,12 @@ Based on this, please:
         self.on_log("Generating comprehensive report...", "info")
 
         try:
-            from modules.reporter import export_report, generate_html, generate_markdown
+            from modules.reporter import (
+                export_report,
+                generate_html,
+                generate_json_report,
+                generate_markdown,
+            )
 
             # Exclude AI analysis from vuln findings for report
             vuln_findings = [f for f in self.findings if f.get("vuln_type") != "AI Analysis"]
@@ -480,13 +537,24 @@ Based on this, please:
                 f.write(md)
 
             # Save HTML
-            html = generate_html(vuln_findings, self.target_url)
+            html = generate_html(
+                vuln_findings,
+                self.target_url,
+                security_headers=self.security_headers,
+            )
             html_path = os.path.join(self.out_dir, "report.html")
             with open(html_path, "w", encoding="utf-8") as f:
                 f.write(html)
 
-            # Save findings JSON
+            # Save findings & structured JSON report
             self._save_json("findings.json", vuln_findings)
+            json_report = generate_json_report(
+                vuln_findings,
+                self.target_url,
+                security_headers=self.security_headers,
+            )
+            self._save_json("report.json", json_report)
+            json_path = os.path.join(self.out_dir, "report.json")
 
             # Write summary
             summary = {
@@ -501,15 +569,17 @@ Based on this, please:
                 "subdomains_found": len(self.subdomains),
                 "urls_scanned": len(self.urls_to_scan),
                 "tech_stack": self.tech_stack,
+                "security_headers": self.security_headers,
                 "report_html": html_path,
                 "report_md": md_path,
+                "report_json": json_path,
             }
             self._save_json("summary.json", summary)
 
             self.on_log(f"Report saved to: {self.out_dir}", "success")
             self.on_log(f"Total: {summary['total_findings']} findings | {summary['critical']} CRITICAL | {summary['high']} HIGH", "success")
             self.on_phase("report", "done")
-            self.on_done({"html": html_path, "md": md_path, "dir": self.out_dir, "summary": summary})
+            self.on_done({"html": html_path, "md": md_path, "json": json_path, "dir": self.out_dir, "summary": summary})
 
         except Exception as e:
             self.on_log(f"Report error: {e}", "error")
