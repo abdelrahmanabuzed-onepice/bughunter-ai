@@ -4,6 +4,7 @@ Just type a domain and press HUNT. Everything is automatic.
 """
 
 import customtkinter as ctk
+import tkinter as tk
 import threading
 import webbrowser
 import os, sys, time, subprocess
@@ -198,6 +199,7 @@ class BugHunterSimple(ctk.CTk):
 
         # ─ Bottom Status Bar ─
         self._build_statusbar()
+        self._bind_clipboard_support()
 
     def _build_phases_panel(self, parent):
         frame = ctk.CTkFrame(parent, fg_color=C["surface"],
@@ -314,6 +316,13 @@ class BugHunterSimple(ctk.CTk):
                       fg_color="transparent", hover_color=C["border"],
                       text_color=C["muted"], width=50,
                       command=self._clear_terminal).pack(side="right")
+        self.copy_log_btn = ctk.CTkButton(
+            header, text="📋 Copy", font=("Inter", 10),
+            fg_color="transparent", hover_color=C["border"],
+            text_color=C["accent"], width=65,
+            command=self._copy_terminal
+        )
+        self.copy_log_btn.pack(side="right", padx=(0, 4))
 
         self.terminal = ctk.CTkTextbox(
             frame,
@@ -555,6 +564,114 @@ class BugHunterSimple(ctk.CTk):
         self.terminal.configure(state="normal")
         self.terminal.delete("1.0", "end")
         self.terminal.configure(state="disabled")
+
+    def _copy_terminal(self, selection_only: bool = False):
+        """Copy selected text or entire log from the terminal to clipboard."""
+        textbox = self.terminal._textbox
+        text = ""
+        if selection_only:
+            try:
+                text = textbox.get("sel.first", "sel.last")
+            except tk.TclError:
+                text = ""
+        if not text:
+            text = textbox.get("1.0", "end-1c")
+        if text:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+            if hasattr(self, "copy_log_btn"):
+                self.copy_log_btn.configure(text="✓ Copied")
+                self.after(1500, lambda: self.copy_log_btn.configure(text="📋 Copy"))
+
+    def _bind_clipboard_support(self):
+        """Enable Ctrl+C/V/X/A (layout-independent) and right-click menus."""
+        def _copy_from_widget(w):
+            try:
+                if isinstance(w, tk.Text):
+                    txt = w.get("sel.first", "sel.last")
+                elif isinstance(w, tk.Entry):
+                    if not w.selection_present():
+                        return
+                    txt = w.selection_get()
+                else:
+                    return
+                self.clipboard_clear()
+                self.clipboard_append(txt)
+                self.update_idletasks()
+            except tk.TclError:
+                pass
+
+        def _paste_into_entry(w):
+            if not isinstance(w, tk.Entry):
+                return
+            try:
+                txt = self.clipboard_get()
+            except tk.TclError:
+                return
+            try:
+                if w.selection_present():
+                    w.delete("sel.first", "sel.last")
+            except tk.TclError:
+                pass
+            w.insert("insert", txt)
+
+        def _cut_from_entry(w):
+            if not isinstance(w, tk.Entry):
+                return
+            _copy_from_widget(w)
+            try:
+                if w.selection_present():
+                    w.delete("sel.first", "sel.last")
+            except tk.TclError:
+                pass
+
+        def _select_all(w):
+            if isinstance(w, tk.Entry):
+                w.select_range(0, "end")
+                w.icursor("end")
+            elif isinstance(w, tk.Text):
+                w.tag_add("sel", "1.0", "end-1c")
+
+        def _on_ctrl_key(event):
+            w = event.widget
+            kc = event.keycode
+            if kc == 67:  # C
+                _copy_from_widget(w)
+                return "break"
+            if kc == 86:  # V
+                _paste_into_entry(w)
+                return "break"
+            if kc == 88:  # X
+                _cut_from_entry(w)
+                return "break"
+            if kc == 65:  # A
+                _select_all(w)
+                return "break"
+
+        self.bind_all("<Control-KeyPress>", _on_ctrl_key, add="+")
+
+        # Right-click menu for Target Entry
+        entry_widget = self.target_entry._entry
+        entry_menu = tk.Menu(self, tearoff=0, bg=C["surface"], fg=C["text"],
+                             activebackground=C["accent"], activeforeground="#FFFFFF")
+        entry_menu.add_command(label="Cut", command=lambda: _cut_from_entry(entry_widget))
+        entry_menu.add_command(label="Copy", command=lambda: _copy_from_widget(entry_widget))
+        entry_menu.add_command(label="Paste", command=lambda: _paste_into_entry(entry_widget))
+        entry_menu.add_separator()
+        entry_menu.add_command(label="Select All", command=lambda: _select_all(entry_widget))
+        entry_widget.bind("<Button-3>", lambda e: entry_menu.tk_popup(e.x_root, e.y_root))
+
+        # Right-click menu for Terminal Log
+        term_widget = self.terminal._textbox
+        term_menu = tk.Menu(self, tearoff=0, bg=C["surface"], fg=C["text"],
+                            activebackground=C["accent"], activeforeground="#FFFFFF")
+        term_menu.add_command(label="Copy Selected", command=lambda: self._copy_terminal(selection_only=True))
+        term_menu.add_command(label="Copy All Log", command=lambda: self._copy_terminal(selection_only=False))
+        term_menu.add_separator()
+        term_menu.add_command(label="Select All", command=lambda: _select_all(term_widget))
+        term_menu.add_command(label="Clear", command=self._clear_terminal)
+        term_widget.bind("<Button-3>", lambda e: term_menu.tk_popup(e.x_root, e.y_root))
 
     def _set_status(self, text: str):
         self.status_lbl.configure(text=text)
