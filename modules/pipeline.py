@@ -30,6 +30,15 @@ PHASES = [
 ]
 
 
+_TECH_VERSION_RE = re.compile(r"(?:^|[/\s-])v?(\d+\.\d+(?:\.\d+)*[a-z0-9_-]*)\b", re.IGNORECASE)
+
+
+def _extract_tech_version(tech: str) -> str | None:
+    """Return concrete major.minor+ version from a banner string, or None when unversioned."""
+    m = _TECH_VERSION_RE.search(tech or "")
+    return m.group(1) if m else None
+
+
 def normalize_target(target: str) -> dict:
     """Normalize a domain or URL into canonical target_url, base_url, domain, hostname, scheme, and slug."""
     raw = (target or "").strip()
@@ -322,6 +331,8 @@ class HuntPipeline:
                     title=pf["title"],
                     description=pf["description"],
                     url=pf["url"],
+                    verification_status=pf.get("verification_status", ""),
+                    evidence_snippet=pf.get("evidence_snippet", ""),
                     cvss=pf.get("cvss_score", 0.0),
                 )
         except Exception as e:
@@ -386,9 +397,16 @@ class HuntPipeline:
             except Exception as e:
                 self.on_log(f"CISA KEV warm error: {e}", "warning")
 
-            # Search CVEs for detected tech stack
+            # Search CVEs only for versioned technologies to avoid false positives
             if self.tech_stack:
                 for tech in self.tech_stack[:3]:
+                    if not _extract_tech_version(tech):
+                        self.on_log(
+                            f"Skipping version-blind NVD CVE lookup for unversioned banner '{tech}' (prevents false positives)",
+                            "info",
+                        )
+                        intel_data.setdefault("skipped_unversioned_tech", []).append(tech)
+                        continue
                     self.on_log(f"Searching NVD CVEs for: {tech}", "info")
                     try:
                         from modules.intel.nvd_cve import search_cves
@@ -406,6 +424,11 @@ class HuntPipeline:
                                     title=f"{c['id']} — {tech}{kev_note}",
                                     description=c.get("description", "")[:300],
                                     url=self.target_url,
+                                    verification_status=f"Banner Version Match ({tech} — verify patch backports)",
+                                    evidence_snippet=(
+                                        f"Detected banner `{tech}` matched NVD record {c['id']} "
+                                        f"(CVSS {c.get('cvss_score', 9.0)}){kev_note}."
+                                    ),
                                     cvss=c.get("cvss_score", 9.0),
                                 )
                         if high:
@@ -502,6 +525,8 @@ class HuntPipeline:
                 url=f.get("url", self.target_url),
                 parameter=f.get("parameter", ""),
                 payload=f.get("payload", ""),
+                verification_status=f.get("verification_status", ""),
+                evidence_snippet=f.get("evidence_snippet", ""),
                 cvss=f.get("cvss", 0.0),
             )
             scan_data["findings"].append(recorded)
@@ -670,6 +695,7 @@ Based on this defensive assessment, please:
 
         try:
             from modules.reporter import (
+                generate_doctor_brief,
                 generate_html,
                 generate_json_report,
                 generate_markdown,
@@ -726,6 +752,19 @@ Based on this defensive assessment, please:
 
             defensive_grade = json_report.get("defensive_grade")
 
+            from modules.reporter import generate_sarif_report
+            sarif_report = generate_sarif_report(
+                vuln_findings,
+                self.target_url,
+                defensive_grade=defensive_grade,
+            )
+            self._save_json("report.sarif", sarif_report)
+            sarif_path = os.path.join(self.out_dir, "report.sarif")
+
+            brief_path = os.path.join(self.out_dir, "doctor_summary.txt")
+            with open(brief_path, "w", encoding="utf-8") as f:
+                f.write(generate_doctor_brief(vuln_findings, self.target_url, defensive_grade=defensive_grade))
+
             # Write summary
             summary = {
                 "target": self.target_url,
@@ -745,6 +784,8 @@ Based on this defensive assessment, please:
                 "report_html": html_path,
                 "report_md": md_path,
                 "report_json": json_path,
+                "report_sarif": sarif_path,
+                "doctor_summary": brief_path,
             }
             self._save_json("summary.json", summary)
 
@@ -759,7 +800,7 @@ Based on this defensive assessment, please:
                 "success",
             )
             self.on_phase("report", "done")
-            self.on_done({"html": html_path, "md": md_path, "json": json_path, "dir": self.out_dir, "summary": summary})
+            self.on_done({"html": html_path, "md": md_path, "json": json_path, "sarif": sarif_path, "dir": self.out_dir, "summary": summary})
 
         except Exception as e:
             self.on_log(f"Report error: {e}", "error")
@@ -768,7 +809,8 @@ Based on this defensive assessment, please:
     # ── Helpers ────────────────────────────────────────────────────────────────
 
     def _make_finding(self, vuln_type, severity, title, description,
-                      url, parameter="", payload="", cvss=0.0) -> dict:
+                      url, parameter="", payload="", cvss=0.0,
+                      verification_status: str = "", evidence_snippet: str = "") -> dict:
         f = {
             "vuln_type": vuln_type, "severity": severity,
             "title": title, "description": description,
@@ -776,12 +818,21 @@ Based on this defensive assessment, please:
             "payload": payload, "cvss_score": cvss,
             "found_at": datetime.now().isoformat(),
         }
+        if verification_status:
+            f["verification_status"] = verification_status
+        if evidence_snippet:
+            f["evidence_snippet"] = evidence_snippet
+        db_evidence = (
+            f"[{verification_status}] {evidence_snippet}"
+            if (verification_status and evidence_snippet)
+            else (evidence_snippet or description)
+        )
         self.findings.append(f)
         if self.session_id:
             add_finding(
                 self.session_id, vuln_type=vuln_type, severity=severity,
                 title=title, description=description, url=url,
-                parameter=parameter, payload=payload, evidence=description,
+                parameter=parameter, payload=payload, evidence=db_evidence,
                 cvss_score=cvss
             )
         self.on_finding(f)

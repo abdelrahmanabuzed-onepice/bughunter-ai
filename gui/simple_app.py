@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import customtkinter as ctk
 import tkinter as tk
+from tkinter import filedialog
 import threading
 import webbrowser
 import os
+import re
 import sys
 import time
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from config import config, save_config
@@ -62,6 +65,16 @@ PHASE_STATUS = {
     "error":   ("✗", C["red"]),
 }
 
+# XSS Hunter bot phases (modules.scanner.xss_hunter on_phase ids)
+XSS_PHASES = [
+    {"id": "target",     "name": "Target Setup",          "icon": "🎯"},
+    {"id": "subdomains", "name": "Subdomain Discovery",   "icon": "🌐"},
+    {"id": "probe",      "name": "Live Host Probe",       "icon": "📡"},
+    {"id": "crawl",      "name": "Page Crawl",            "icon": "🕷"},
+    {"id": "test",       "name": "Injection Testing",     "icon": "💉"},
+    {"id": "save",       "name": "Report & Database",     "icon": "💾"},
+]
+
 AI_PROVIDER_CHOICES = ["auto", "ollama", "gemini", "openai", "off"]
 
 
@@ -92,6 +105,9 @@ class BugHunterSimple(ctk.CTk):
         self.output_base = os.path.join(
             os.path.dirname(os.path.dirname(__file__)), "reports"
         )
+        self.xss_thread = None
+        self.xss_stop = None
+        self._report_btns_shown = False
 
         self._build_ui()
         self._check_ai_status()
@@ -163,6 +179,18 @@ class BugHunterSimple(ctk.CTk):
         input_inner = ctk.CTkFrame(input_frame, fg_color="transparent")
         input_inner.pack(fill="x", padx=25, pady=15)
 
+        # ─ Mode switch: Defensive Audit / XSS Hunter ─
+        self.mode_var = ctk.StringVar(value="Audit")
+        self.mode_switch = ctk.CTkSegmentedButton(
+            input_inner, values=["Audit", "XSS Hunter"],
+            variable=self.mode_var, command=self._on_mode_change,
+            font=("Inter", 12, "bold"), height=40,
+            fg_color=C["card"], selected_color=C["accent"],
+            selected_hover_color="#2563EB", unselected_color=C["card"],
+            unselected_hover_color=C["border"], text_color=C["text"],
+        )
+        self.mode_switch.pack(side="left", padx=(0, 14))
+
         ctk.CTkLabel(
             input_inner, text="TARGET", font=("Inter", 10, "bold"),
             text_color=C["muted"]
@@ -195,32 +223,84 @@ class BugHunterSimple(ctk.CTk):
         )
         self.audit_btn.pack(side="left")
 
-        opts_frame = ctk.CTkFrame(input_inner, fg_color="transparent")
-        opts_frame.pack(side="left", padx=(12, 0))
+        self.opts_frame = ctk.CTkFrame(input_inner, fg_color="transparent")
+        self.opts_frame.pack(side="left", padx=(12, 0))
         self.skip_ai_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
-            opts_frame, text="Skip AI", variable=self.skip_ai_var,
+            self.opts_frame, text="Skip AI", variable=self.skip_ai_var,
             font=("Inter", 11), text_color=C["text"],
             checkbox_width=16, checkbox_height=16,
         ).pack(anchor="w")
         self.posture_only_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
-            opts_frame, text="Posture Only", variable=self.posture_only_var,
+            self.opts_frame, text="Posture Only", variable=self.posture_only_var,
             font=("Inter", 11), text_color=C["text"],
             checkbox_width=16, checkbox_height=16,
         ).pack(anchor="w", pady=(2, 0))
         self.free_apis_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
-            opts_frame, text="Free APIs", variable=self.free_apis_var,
+            self.opts_frame, text="Free APIs", variable=self.free_apis_var,
             font=("Inter", 11), text_color=C["accent"],
             checkbox_width=16, checkbox_height=16,
         ).pack(anchor="w", pady=(2, 0))
+
+        # ─ XSS Hunter options (visible only in XSS Hunter mode) ─
+        self.xss_opts_frame = ctk.CTkFrame(input_inner, fg_color="transparent")
+        xss_row1 = ctk.CTkFrame(self.xss_opts_frame, fg_color="transparent")
+        xss_row1.pack(anchor="w")
+        xss_row2 = ctk.CTkFrame(self.xss_opts_frame, fg_color="transparent")
+        xss_row2.pack(anchor="w", pady=(3, 0))
+
+        def _xss_entry(parent, label, var, width=46):
+            ctk.CTkLabel(
+                parent, text=label, font=("Inter", 10), text_color=C["muted"]
+            ).pack(side="left")
+            e = ctk.CTkEntry(
+                parent, textvariable=var, width=width,
+                font=("JetBrains Mono", 11), fg_color=C["card"],
+                border_color=C["border"], text_color=C["text"], height=26
+            )
+            e.pack(side="left", padx=(3, 8))
+            return e
+
+        self.xss_pages_var = ctk.StringVar(value="40")
+        self.xss_depth_var = ctk.StringVar(value="3")
+        self.xss_delay_var = ctk.StringVar(value="0.2")
+        self.xss_autoexp_var = ctk.BooleanVar(value=True)
+        # Proof URL the browser proof redirects to (engine key: proof_url)
+        self.xss_proof_var = ctk.StringVar(
+            value=str(config.get("xss_proof_url", "https://www.google.com") or "https://www.google.com")
+        )
+        self.xss_pages_entry = _xss_entry(xss_row1, "Pages", self.xss_pages_var)
+        self.xss_depth_entry = _xss_entry(xss_row1, "Depth", self.xss_depth_var)
+        self.xss_delay_entry = _xss_entry(xss_row2, "Delay", self.xss_delay_var, width=52)
+        self.xss_proof_entry = _xss_entry(xss_row2, "Proof URL", self.xss_proof_var, width=170)
+        xss_row3 = ctk.CTkFrame(self.xss_opts_frame, fg_color="transparent")
+        xss_row3.pack(anchor="w", pady=(3, 0))
+        ctk.CTkButton(
+            xss_row3, text="📋 Load Targets List", font=("Inter", 11),
+            fg_color=C["card"], hover_color=C["border"],
+            border_color=C["border"], border_width=1,
+            text_color=C["text"], height=26, width=150,
+            command=self._load_target_list,
+        ).pack(side="left")
+        ctk.CTkCheckBox(
+            xss_row3, text="Auto Exploit", variable=self.xss_autoexp_var,
+            font=("Inter", 11), text_color=C["text"],
+            checkbox_width=16, checkbox_height=16,
+        ).pack(side="left", padx=(8, 0))
+        self.xss_confirm_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            xss_row2, text="Browser Proof", variable=self.xss_confirm_var,
+            font=("Inter", 11), text_color=C["text"],
+            checkbox_width=16, checkbox_height=16,
+        ).pack(side="left", pady=(4, 0))
 
         initial_provider = str(config.get("ai_provider", "auto") or "auto").lower()
         if initial_provider not in AI_PROVIDER_CHOICES:
             initial_provider = "auto"
         self.ai_provider_var = ctk.StringVar(value=initial_provider)
-        ctk.CTkOptionMenu(
+        self.ai_menu = ctk.CTkOptionMenu(
             input_inner,
             variable=self.ai_provider_var,
             values=AI_PROVIDER_CHOICES,
@@ -230,7 +310,8 @@ class BugHunterSimple(ctk.CTk):
             fg_color=C["card"],
             button_color=C["border"],
             text_color=C["text"],
-        ).pack(side="left", padx=(10, 0))
+        )
+        self.ai_menu.pack(side="left", padx=(10, 0))
 
         # Doctor-Ready Report Export Buttons (shown on completion)
         self.report_btn = ctk.CTkButton(
@@ -256,6 +337,14 @@ class BugHunterSimple(ctk.CTk):
             fg_color=C["purple"], hover_color="#7C3AED",
             height=44, width=145, corner_radius=10,
             command=self._open_md_report,
+        )
+        self.brief_btn = ctk.CTkButton(
+            input_inner,
+            text="📋 Copy Brief",
+            font=("Inter", 12, "bold"),
+            fg_color=C["orange"], hover_color="#EA580C",
+            height=44, width=120, corner_radius=10,
+            command=self._copy_doctor_brief,
         )
         self.audit_folder_btn = ctk.CTkButton(
             input_inner,
@@ -291,38 +380,14 @@ class BugHunterSimple(ctk.CTk):
         frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         frame.pack_propagate(False)
 
-        ctk.CTkLabel(
+        self.phases_title = ctk.CTkLabel(
             frame, text="AUDIT PHASES",
             font=("Inter", 10, "bold"), text_color=C["muted"]
-        ).pack(anchor="w", padx=18, pady=(16, 6))
+        )
+        self.phases_title.pack(anchor="w", padx=18, pady=(16, 6))
 
-        for phase in PHASES:
-            row = ctk.CTkFrame(frame, fg_color="transparent")
-            row.pack(fill="x", padx=12, pady=3)
-
-            icon_lbl = ctk.CTkLabel(row, text=phase["icon"], font=("Inter", 16), width=30)
-            icon_lbl.pack(side="left")
-
-            text_col = ctk.CTkFrame(row, fg_color="transparent")
-            text_col.pack(side="left", fill="x", expand=True, padx=8)
-
-            name_lbl = ctk.CTkLabel(
-                text_col, text=phase["name"],
-                font=("Inter", 12), text_color=C["text"], anchor="w"
-            )
-            name_lbl.pack(fill="x")
-
-            status_lbl = ctk.CTkLabel(
-                text_col, text="● Pending",
-                font=("Inter", 10), text_color=C["muted"], anchor="w"
-            )
-            status_lbl.pack(fill="x")
-
-            self.phase_labels[phase["id"]] = {
-                "status": status_lbl,
-                "icon": icon_lbl,
-                "row": row,
-            }
+        self.phases_container = ctk.CTkFrame(frame, fg_color="transparent")
+        self.phases_container.pack(fill="x")
 
         ctk.CTkFrame(frame, fg_color=C["border"], height=1).pack(fill="x", padx=12, pady=12)
 
@@ -392,6 +457,41 @@ class BugHunterSimple(ctk.CTk):
             command=self._open_folder, state="disabled"
         )
         self.folder_btn.pack(fill="x", padx=12, pady=12)
+
+        self._build_phase_rows(PHASES)
+
+    def _build_phase_rows(self, phases):
+        """(Re)build the phase rows inside the phases container."""
+        for w in self.phases_container.winfo_children():
+            w.destroy()
+        self.phase_labels = {}
+        for phase in phases:
+            row = ctk.CTkFrame(self.phases_container, fg_color="transparent")
+            row.pack(fill="x", padx=12, pady=3)
+
+            icon_lbl = ctk.CTkLabel(row, text=phase["icon"], font=("Inter", 16), width=30)
+            icon_lbl.pack(side="left")
+
+            text_col = ctk.CTkFrame(row, fg_color="transparent")
+            text_col.pack(side="left", fill="x", expand=True, padx=8)
+
+            name_lbl = ctk.CTkLabel(
+                text_col, text=phase["name"],
+                font=("Inter", 12), text_color=C["text"], anchor="w"
+            )
+            name_lbl.pack(fill="x")
+
+            status_lbl = ctk.CTkLabel(
+                text_col, text="● Pending",
+                font=("Inter", 10), text_color=C["muted"], anchor="w"
+            )
+            status_lbl.pack(fill="x")
+
+            self.phase_labels[phase["id"]] = {
+                "status": status_lbl,
+                "icon": icon_lbl,
+                "row": row,
+            }
 
     def _build_findings_panel(self, parent):
         frame = ctk.CTkFrame(
@@ -503,8 +603,63 @@ class BugHunterSimple(ctk.CTk):
     def _toggle_audit(self):
         if self.is_auditing:
             self._stop_audit()
+        elif self.mode_var.get() == "XSS Hunter":
+            self._start_xss_hunt()
         else:
             self._start_audit()
+
+    # ── Mode Switch (Audit / XSS Hunter) ─────────────────────────────────
+
+    def _repack_input_widgets(self):
+        """Repack mode-dependent input-bar widgets in a stable order."""
+        report_btns = (self.report_btn, self.json_btn, self.md_btn,
+                       self.brief_btn, self.audit_folder_btn)
+        for w in (self.opts_frame, self.xss_opts_frame, *report_btns):
+            w.pack_forget()
+        if self.mode_var.get() == "XSS Hunter":
+            self.xss_opts_frame.pack(side="left", padx=(12, 0))
+        else:
+            self.opts_frame.pack(side="left", padx=(12, 0))
+            self.ai_menu.pack(side="left", padx=(10, 0))
+        if self._report_btns_shown:
+            self.report_btn.pack(side="left", padx=(10, 0))
+            self.json_btn.pack(side="left", padx=(6, 0))
+            self.md_btn.pack(side="left", padx=(6, 0))
+            if self.mode_var.get() != "XSS Hunter":
+                self.brief_btn.pack(side="left", padx=(6, 0))
+            self.audit_folder_btn.pack(side="left", padx=(6, 0))
+
+    def _on_mode_change(self, value=None):
+        xss = self.mode_var.get() == "XSS Hunter"
+        if xss:
+            self.target_entry.configure(
+                placeholder_text="company.com  ·  a.com, b.com  ·  📋 Load Targets List →"
+            )
+            self.audit_btn.configure(
+                text="  🩸  START XSS HUNT  ",
+                fg_color=C["orange"], hover_color="#EA580C"
+            )
+            self._build_phase_rows(XSS_PHASES)
+            self.phases_title.configure(text="XSS HUNT PHASES")
+            self.findings_placeholder.configure(
+                text="🩸\n\nEnter authorized target(s) and\npress START XSS HUNT\n\nReflected & confirmed XSS findings\nwill appear here as they are verified."
+            )
+            self._set_status("XSS Hunter ready — enter authorized domain(s)")
+        else:
+            self.target_entry.configure(
+                placeholder_text="example.com  or  https://app.example.com"
+            )
+            self.audit_btn.configure(
+                text="  🛡️  START AUDIT  ",
+                fg_color=C["accent"], hover_color="#2563EB"
+            )
+            self._build_phase_rows(PHASES)
+            self.phases_title.configure(text="AUDIT PHASES")
+            self.findings_placeholder.configure(
+                text="🛡️\n\nEnter a domain or URL and\npress START AUDIT\n\nDefensive findings will appear here\nas they are verified."
+            )
+            self._set_status("Ready — Enter a domain or URL to begin defensive audit")
+        self._repack_input_widgets()
 
     def _start_audit(self):
         target = self.target_var.get().strip()
@@ -531,8 +686,11 @@ class BugHunterSimple(ctk.CTk):
             self._set_status("Invalid target — enter a domain or http(s) URL")
             return
 
+        if set(self.phase_labels.keys()) != {p["id"] for p in PHASES}:
+            self._build_phase_rows(PHASES)
         self._reset_ui()
         self.is_auditing = True
+        self.mode_switch.configure(state="disabled")
         self.audit_btn.configure(
             text="  ⬛  STOP AUDIT  ", fg_color=C["red"], hover_color="#B91C1C"
         )
@@ -550,14 +708,233 @@ class BugHunterSimple(ctk.CTk):
         self.audit_thread.start()
 
     def _stop_audit(self):
+        if self.mode_var.get() == "XSS Hunter":
+            if self.xss_stop is not None:
+                self.xss_stop.set()
+            self.is_auditing = False
+            self.audit_btn.configure(
+                text="  🩸  START XSS HUNT  ",
+                fg_color=C["orange"], hover_color="#EA580C"
+            )
+            self.mode_switch.configure(state="normal")
+            self.log("XSS hunt stopped by user.", "warning")
+            self._set_status("XSS hunt stopped.")
+            return
         if self.pipeline:
             self.pipeline.stop()
         self.is_auditing = False
         self.audit_btn.configure(
             text="  🛡️  START AUDIT  ", fg_color=C["accent"], hover_color="#2563EB"
         )
+        self.mode_switch.configure(state="normal")
         self.log("Audit stopped by user.", "warning")
         self._set_status("Audit stopped.")
+
+    def _load_target_list(self):
+        """Pick a text file of targets (one per line, # comments allowed) and
+        load it into the target entry — the bot accepts comma/newline lists."""
+        path = filedialog.askopenfilename(
+            title="Load targets list",
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                items = [
+                    ln.strip()
+                    for ln in fh
+                    if ln.strip() and not ln.strip().startswith("#")
+                ]
+        except OSError as exc:
+            self.log(f"Could not read targets list: {exc}", "warning")
+            return
+        if not items:
+            self.log("Targets list is empty.", "warning")
+            return
+        existing = [t for t in re.split(r"[,\s]+", self.target_var.get()) if t]
+        merged = list(dict.fromkeys(existing + items))
+        self.target_var.set(", ".join(merged))
+        self.log(f"Loaded {len(items)} target(s) from {os.path.basename(path)} "
+                 f"— total {len(merged)} in scope list", "success")
+
+    def _start_xss_hunt(self):
+        raw = self.target_var.get().strip()
+        targets = [t.strip() for t in re.split(r"[,\s]+", raw) if t.strip()]
+        if not targets:
+            self._flash_entry()
+            return
+
+        def _int(var, default, lo, hi):
+            try:
+                return max(lo, min(hi, int(var.get())))
+            except (TypeError, ValueError):
+                return default
+
+        try:
+            delay = max(0.0, min(5.0, float(self.xss_delay_var.get())))
+        except (TypeError, ValueError):
+            delay = 0.2
+
+        if set(self.phase_labels.keys()) != {p["id"] for p in XSS_PHASES}:
+            self._build_phase_rows(XSS_PHASES)
+        self._reset_ui()
+        self.is_auditing = True
+        self.mode_switch.configure(state="disabled")
+        self.audit_btn.configure(
+            text="  ⬛  STOP HUNT  ", fg_color=C["red"], hover_color="#B91C1C"
+        )
+        self.finding_count = 0
+        self.audit_start = time.time()
+        self._start_timer()
+
+        if self.findings_placeholder.winfo_exists():
+            self.findings_placeholder.pack_forget()
+
+        confirm = bool(self.xss_confirm_var.get())
+        auto_exploit = bool(self.xss_autoexp_var.get())
+        pages = _int(self.xss_pages_var, 40, 1, 500)
+        depth = _int(self.xss_depth_var, 3, 1, 10)
+
+        def _valid_proof_url(value: str) -> bool:
+            return value.startswith("http://") or value.startswith("https://")
+
+        # Browser-proof redirect target: fall back to the configured default
+        proof_url = str(self.xss_proof_var.get() or "").strip()
+        if not _valid_proof_url(proof_url):
+            proof_url = str(config.get("xss_proof_url", "https://www.google.com") or "").strip()
+            if not _valid_proof_url(proof_url):
+                proof_url = "https://www.google.com"
+            self.log("invalid proof URL, using default", "muted")
+        self.xss_proof_var.set(proof_url)
+        config["xss_proof_url"] = proof_url
+        try:
+            save_config(config)
+        except OSError as exc:
+            self.log(f"Could not persist proof URL: {exc}", "warning")
+
+        out_dir = os.path.join(
+            self.output_base, datetime.now().strftime("xss_%Y%m%d_%H%M%S")
+        )
+
+        self.log(f"XSS Hunter targets ({len(targets)}): {', '.join(targets)}", "info")
+        self.log(
+            f"Options: pages={pages} depth={depth} delay={delay}s "
+            f"proof_url={proof_url} "
+            f"browser_proof={'on' if confirm else 'off'} "
+            f"auto_exploit={'on' if auto_exploit else 'off'} | Output: {out_dir}",
+            "muted",
+        )
+        self._set_status(f"XSS Hunt started — {len(targets)} target(s)")
+
+        self.xss_stop = threading.Event()
+
+        def work():
+            try:
+                from modules.scanner.xss_hunter import run_xss_hunt
+
+                agg = run_xss_hunt(
+                    targets=targets,
+                    output_dir=out_dir,
+                    cfg={
+                        "delay": delay,
+                        "max_pages": pages,
+                        "max_depth": depth,
+                        "max_params": 60,
+                        "confirm": confirm,
+                        "auto_exploit": auto_exploit,
+                        "proof_url": proof_url,
+                        "timeout": 10,
+                        "verify_ssl": False,
+                    },
+                    on_log=lambda m, lvl="info": self._on_log(m, lvl),
+                    on_finding=self._on_finding,
+                    on_phase=lambda pid, tgt=None: self._on_xss_phase(pid, tgt),
+                    stop_flag=self.xss_stop.is_set,
+                )
+                self._safe_after(0, lambda: self._finish_xss(agg, out_dir))
+            except Exception as exc:  # keep the GUI alive on any bot failure
+                self._on_log(f"XSS Hunter failed: {exc}", "error")
+                self._safe_after(0, lambda: self._finish_xss(None, out_dir))
+
+        self.xss_thread = threading.Thread(target=work, daemon=True)
+        self.xss_thread.start()
+
+    def _on_xss_phase(self, phase_id: str, tgt=None):
+        def update():
+            ids = [p["id"] for p in XSS_PHASES]
+            if phase_id == "target":
+                # new target begins — reset the cycle
+                for widgets in self.phase_labels.values():
+                    widgets["status"].configure(text="● Pending", text_color=C["muted"])
+            if phase_id not in ids:
+                return
+            for pid in ids[: ids.index(phase_id)]:
+                widgets = self.phase_labels.get(pid)
+                if widgets:
+                    sym, color = PHASE_STATUS["done"]
+                    widgets["status"].configure(text=f"{sym} Complete", text_color=color)
+            widgets = self.phase_labels.get(phase_id)
+            if not widgets:
+                return
+            sym, color = PHASE_STATUS["running"]
+            name = next((p["name"] for p in XSS_PHASES if p["id"] == phase_id), phase_id)
+            widgets["status"].configure(text=f"{sym} Running...", text_color=color)
+            if tgt:
+                self._set_status(f"XSS — {name}: {tgt}")
+            else:
+                self._set_status(f"XSS — {name}...")
+        self._safe_after(0, update)
+
+    def _finish_xss(self, agg, out_dir):
+        def finish():
+            self.is_auditing = False
+            self.audit_btn.configure(
+                text="  🩸  START XSS HUNT  ",
+                fg_color=C["orange"], hover_color="#EA580C"
+            )
+            self.mode_switch.configure(state="normal")
+            self.folder_btn.configure(state="normal")
+            for widgets in self.phase_labels.values():
+                sym, color = PHASE_STATUS["done"]
+                widgets["status"].configure(text=f"{sym} Complete", text_color=color)
+
+            results = agg.get("results", []) if isinstance(agg, dict) else []
+            all_f = [f for r in results for f in r.get("findings", [])]
+            confirmed = sum(1 for f in all_f if f.get("confirmed"))
+            browser_conf = sum(
+                1 for f in all_f
+                if f.get("confirmed") and str(f.get("context", "")).lower() != "redirect"
+            )
+            paths = agg.get("report_paths", {}) if isinstance(agg, dict) else {}
+            self.current_report = {
+                "html": paths.get("html"), "md": paths.get("md"),
+                "json": paths.get("json"), "dir": out_dir,
+            }
+            self.report_btn.configure(text="🌐 XSS HTML Report")
+            self._report_btns_shown = True
+            self._repack_input_widgets()
+
+            elapsed = int(time.time() - self.audit_start)
+            self.elapsed_lbl.configure(text=f"Completed in {elapsed // 60}m {elapsed % 60}s")
+            self.grade_rating_lbl.configure(
+                text=f"XSS Hunt — {confirmed} confirmed / {len(all_f)} findings"
+            )
+            self._set_status(
+                f"XSS Hunt complete — {len(all_f)} findings · {confirmed} confirmed "
+                f"(browser: {browser_conf})"
+            )
+            if agg is not None:
+                self.log(
+                    f"XSS Hunt complete! Findings: {len(all_f)} · "
+                    f"Confirmed: {confirmed} (browser: {browser_conf})",
+                    "success",
+                )
+            html = self.current_report.get("html")
+            if html and os.path.isfile(html):
+                webbrowser.open(f"file:///{html.replace(os.sep, '/')}")
+
+        self._safe_after(0, finish)
 
     def _reset_ui(self):
         for widgets in self.phase_labels.values():
@@ -573,7 +950,8 @@ class BugHunterSimple(ctk.CTk):
         self.grade_score_lbl.configure(text="Score: — / 100")
         self.grade_rating_lbl.configure(text="Audit in progress...")
         self.folder_btn.configure(state="disabled")
-        for btn in (self.report_btn, self.json_btn, self.md_btn, self.audit_folder_btn):
+        self._report_btns_shown = False
+        for btn in (self.report_btn, self.json_btn, self.md_btn, self.brief_btn, self.audit_folder_btn):
             btn.pack_forget()
         self.current_report = None
 
@@ -618,10 +996,9 @@ class BugHunterSimple(ctk.CTk):
                 text="  🛡️  START AUDIT  ", fg_color=C["accent"], hover_color="#2563EB"
             )
             self.folder_btn.configure(state="normal")
-            self.report_btn.pack(side="left", padx=(10, 0))
-            self.json_btn.pack(side="left", padx=(6, 0))
-            self.md_btn.pack(side="left", padx=(6, 0))
-            self.audit_folder_btn.pack(side="left", padx=(6, 0))
+            self.report_btn.configure(text="🩺 Doctor HTML Report")
+            self._report_btns_shown = True
+            self._repack_input_widgets()
 
             summary = report_paths.get("summary", {}) or {}
             elapsed = int(time.time() - self.audit_start)
@@ -679,6 +1056,24 @@ class BugHunterSimple(ctk.CTk):
             corner_radius=4
         ).pack(side="left")
 
+        # XSS Hunter: confirmed/reflected badge + injection context
+        ctx = str(finding.get("context", "") or "")
+        if finding.get("confirmed"):
+            badge = "✓ CONFIRMED" + (f" · {ctx}" if ctx and ctx.lower() != "redirect" else "")
+            ctk.CTkLabel(
+                top, text=f" {badge} ",
+                font=("Inter", 9, "bold"),
+                fg_color=C["green"], text_color="white",
+                corner_radius=4
+            ).pack(side="left", padx=(4, 0))
+        elif ctx and not finding.get("ai_generated"):
+            ctk.CTkLabel(
+                top, text=f" {ctx} ",
+                font=("Inter", 9),
+                fg_color=C["dim"], text_color=C["muted"],
+                corner_radius=4
+            ).pack(side="left", padx=(4, 0))
+
         cvss = finding.get("cvss_score", finding.get("cvss", 0))
         if cvss:
             ctk.CTkLabel(
@@ -698,7 +1093,40 @@ class BugHunterSimple(ctk.CTk):
                 card, text=url[:60] + ("..." if len(url) > 60 else ""),
                 font=("JetBrains Mono", 10), text_color=C["muted"],
                 anchor="w"
+            ).pack(fill="x", padx=12, pady=(0, 3))
+
+        poc = str(finding.get("poc_url", "") or "")
+        marked_poc = ""
+        exploit = finding.get("exploit") or {}
+        if exploit.get("marker"):
+            marked_poc = str(exploit.get("poc_url", "") or "")
+            state = "verified" if exploit.get("verified") else "fired"
+            ctk.CTkLabel(
+                card, text=(f"🎯 Exploit marker: {exploit.get('marker')} ({state}) — "
+                            f"redirect beacon left on target"),
+                font=("Inter", 10, "bold"), text_color=C["green"],
+                anchor="w"
+            ).pack(fill="x", padx=12, pady=(0, 3))
+        if poc and poc != url:
+            ctk.CTkLabel(
+                card, text="PoC: " + poc[:70] + ("..." if len(poc) > 70 else ""),
+                font=("JetBrains Mono", 10), text_color=C["muted"],
+                anchor="w"
             ).pack(fill="x", padx=12, pady=(0, 8))
+        elif url:
+            card.winfo_children()[-1].pack_configure(pady=(0, 8))
+
+        # One-click copy for the exploit artifacts (only when present)
+        payload_val = str(finding.get("payload", "") or "")
+        if poc or payload_val or marked_poc:
+            copy_row = ctk.CTkFrame(card, fg_color="transparent")
+            copy_row.pack(fill="x", padx=12, pady=(0, 8))
+            if poc:
+                self._add_copy_button(copy_row, "📋 PoC", poc)
+            if payload_val:
+                self._add_copy_button(copy_row, "📋 Payload", payload_val)
+            if marked_poc and marked_poc != poc:
+                self._add_copy_button(copy_row, "🎯 Marked PoC", marked_poc)
 
         self.finding_count += 1
         self.findings_count_lbl.configure(
@@ -710,6 +1138,28 @@ class BugHunterSimple(ctk.CTk):
         if target_lbl is not None:
             cur = int(target_lbl.cget("text") or "0")
             target_lbl.configure(text=str(cur + 1))
+
+    def _add_copy_button(self, parent, label: str, text: str):
+        """Small copy-to-clipboard button with brief visual feedback."""
+        btn = ctk.CTkButton(
+            parent, text=label, font=("Inter", 10), width=84, height=22,
+            fg_color=C["dim"], hover_color=C["border"], text_color=C["muted"],
+            corner_radius=5,
+        )
+
+        def copy():
+            try:
+                self.clipboard_clear()
+                self.clipboard_append(text)
+                self.update_idletasks()
+            except tk.TclError:
+                return
+            btn.configure(text="✓")
+            self._safe_after(1200, lambda: btn.configure(text=label))
+
+        btn.configure(command=copy)
+        btn.pack(side="left", padx=(0, 6))
+        return btn
 
     def log(self, message: str, level: str = "info"):
         ts = time.strftime("%H:%M:%S")
@@ -833,17 +1283,29 @@ class BugHunterSimple(ctk.CTk):
         }
         self.bind_all("<Control-KeyPress>", _on_ctrl_key, add="+")
 
+        def _make_entry_menu(w):
+            menu = tk.Menu(
+                self, tearoff=0, bg=C["surface"], fg=C["text"],
+                activebackground=C["accent"], activeforeground="#FFFFFF"
+            )
+            menu.add_command(label="Cut", command=lambda: _cut_from_entry(w))
+            menu.add_command(label="Copy", command=lambda: _copy_from_widget(w))
+            menu.add_command(label="Paste", command=lambda: _paste_into_entry(w))
+            menu.add_separator()
+            menu.add_command(label="Select All", command=lambda: _select_all(w))
+            w.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
+            return menu
+
         entry_widget = self.target_entry._entry
-        entry_menu = tk.Menu(
-            self, tearoff=0, bg=C["surface"], fg=C["text"],
-            activebackground=C["accent"], activeforeground="#FFFFFF"
-        )
-        entry_menu.add_command(label="Cut", command=lambda: _cut_from_entry(entry_widget))
-        entry_menu.add_command(label="Copy", command=lambda: _copy_from_widget(entry_widget))
-        entry_menu.add_command(label="Paste", command=lambda: _paste_into_entry(entry_widget))
-        entry_menu.add_separator()
-        entry_menu.add_command(label="Select All", command=lambda: _select_all(entry_widget))
-        entry_widget.bind("<Button-3>", lambda e: entry_menu.tk_popup(e.x_root, e.y_root))
+        self._entry_menus = [_make_entry_menu(entry_widget)]
+
+        # XSS Hunter option entries (Pages/Depth/Delay/Proof URL) get the same
+        # right-click menu; Ctrl+C/V/X/A already reach them via the bind_all above.
+        for entry_attr in ("xss_pages_entry", "xss_depth_entry",
+                           "xss_delay_entry", "xss_proof_entry"):
+            option_entry = getattr(self, entry_attr, None)
+            if option_entry is not None:
+                self._entry_menus.append(_make_entry_menu(option_entry._entry))
 
         term_widget = self.terminal._textbox
         term_menu = tk.Menu(
@@ -871,6 +1333,27 @@ class BugHunterSimple(ctk.CTk):
     def _open_report(self):
         if self.current_report and self.current_report.get("html"):
             webbrowser.open(f"file:///{self.current_report['html'].replace(os.sep, '/')}")
+
+    def _copy_doctor_brief(self):
+        """Copy doctor_summary.txt (Arabic + English brief) to clipboard in 1 click."""
+        if not self.current_report:
+            return
+        brief_path = (
+            self.current_report.get("doctor_summary")
+            or (self.current_report.get("summary") or {}).get("doctor_summary")
+        )
+        if not brief_path and self.current_report.get("dir"):
+            candidate = os.path.join(self.current_report["dir"], "doctor_summary.txt")
+            if os.path.isfile(candidate):
+                brief_path = candidate
+        if brief_path and os.path.isfile(brief_path):
+            with open(brief_path, "r", encoding="utf-8") as f:
+                text = f.read()
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+            self.brief_btn.configure(text="✓ Brief Copied")
+            self._safe_after(1500, lambda: self.brief_btn.configure(text="📋 Copy Brief"))
 
     def _open_json_report(self):
         if self.current_report and self.current_report.get("json"):

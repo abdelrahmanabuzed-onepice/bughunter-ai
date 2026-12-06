@@ -24,6 +24,7 @@ DEFAULTS = {
     "greynoise_key": "",              # free at greynoise.io
 
     # Scanner Settings
+    "xss_proof_url": "https://www.google.com",  # XSS Hunter execution-proof redirect target
     "threads": 10,
     "timeout": 10,
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",

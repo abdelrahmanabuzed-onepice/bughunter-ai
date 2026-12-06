@@ -818,8 +818,25 @@ def run_posture_audit(target_url: str, timeout: float = 10.0) -> dict[str, Any]:
         html_assets=html_assets,
     )
 
+    present_hdrs = sorted((http_posture.get("headers_present") or {}).keys())
+    present_summary = ", ".join(present_hdrs) if present_hdrs else "none"
+    http_status = http_posture.get("status_code") or "N/A"
+    http_snippet = f"HTTP {http_status} | Present security headers: {present_summary}"
+
+    section_meta = [
+        (tls, "Confirmed (TLS Handshake)", lambda t: (
+            f"TLS {tls.get('protocol') or '?'} | Cipher: {(tls.get('cipher') or ['?'])[0] if isinstance(tls.get('cipher'), (list, tuple)) else tls.get('cipher') or '?'}"
+        )),
+        (https_redirect, "Confirmed (HTTP Redirect Probe)", lambda t: f"HTTP->HTTPS redirect audit on {base_url}"),
+        (http_posture, "Passive Observation (Header Verified)", lambda t: http_snippet),
+        (html_assets, "Confirmed (HTML Asset Match)", lambda t: f"Matched in HTML body of {target_url}"),
+        (email_posture, "Passive Observation (DNS TXT/MX/CAA)", lambda t: f"DNS TXT/MX/CAA query for {hostname}"),
+        (well_known, "Passive Observation (Well-Known Probe)", lambda t: f"Probed .well-known / robots.txt on {base_url}"),
+    ]
+
     findings: list[dict[str, Any]] = []
-    for section in (tls, https_redirect, http_posture, html_assets, email_posture, well_known):
+    for section, ver_status, snippet_fn in section_meta:
+        snippet = snippet_fn("")
         for sev, title, desc, cvss in section.get("issues", []):
             findings.append({
                 "vuln_type": "Security Posture",
@@ -829,6 +846,8 @@ def run_posture_audit(target_url: str, timeout: float = 10.0) -> dict[str, Any]:
                 "url": target_url,
                 "parameter": "",
                 "payload": "",
+                "verification_status": ver_status,
+                "evidence_snippet": snippet if title.startswith(("Missing ", "Weak HSTS", "Empty Content-Security", "CSP in ")) else desc,
                 "cvss_score": cvss,
             })
 

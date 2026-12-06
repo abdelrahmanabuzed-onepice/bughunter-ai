@@ -438,6 +438,8 @@ def generate_markdown(
         remediation = _get_remediation(vtype, title)
         vector = f.get("payload") or "Passive / Configuration Check"
         observation = f.get("evidence") or f.get("description") or "Defensive condition verified during audit."
+        ver_status = f.get("verification_status") or "Passive / Configuration Check"
+        snippet = f.get("evidence_snippet") or ""
 
         lines += [
             f"### {i}. {title}",
@@ -445,6 +447,7 @@ def generate_markdown(
             "| Field | Value |",
             "|-------|-------|",
             f"| **Severity** | {sev} |",
+            f"| **Verification** | {ver_status} |",
             f"| **Type** | {vtype} |",
             f"| **OWASP / CWE** | {owasp_cwe} |",
             f"| **CVSS Score** | {f.get('cvss_score', f.get('cvss', 'N/A'))} |",
@@ -460,6 +463,14 @@ def generate_markdown(
             "**Audit Observation:**  ",
             f"{observation}",
             "",
+        ]
+        if snippet:
+            lines += [
+                "**Captured Proof / Response Snippet:**  ",
+                f"```\n{snippet}\n```",
+                "",
+            ]
+        lines += [
             "**Impact:**  ",
             impact,
             "",
@@ -697,6 +708,9 @@ def generate_json_report(
         enriched["owasp_cwe"] = _get_owasp_cwe(vtype, title)
         enriched["impact"] = _get_impact(vtype, title)
         enriched["remediation"] = _get_remediation(vtype, title)
+        enriched["verification_status"] = f.get("verification_status") or "Passive / Configuration Check"
+        if f.get("evidence_snippet"):
+            enriched["evidence_snippet"] = f["evidence_snippet"]
         enriched_findings.append(enriched)
 
     report = {
@@ -774,6 +788,21 @@ def generate_html(
         safe_param     = esc(f.get("parameter", "") or "N/A")
         safe_vector    = esc(f.get("payload", "") or "Passive / Configuration Check")
         safe_evidence  = esc(f.get("evidence") or f.get("description") or "Verified during defensive audit.")
+        raw_ver_status = str(f.get("verification_status") or "Passive / Configuration Check")
+        safe_ver_status = esc(raw_ver_status)
+        ver_lower = raw_ver_status.lower()
+        ver_cls = (
+            "verify-unconfirmed"
+            if ("unconfirmed" in ver_lower or "unverified" in ver_lower)
+            else ("verify-confirmed" if ("confirmed" in ver_lower or "verified" in ver_lower) else "verify-passive")
+        )
+        raw_snippet    = str(f.get("evidence_snippet") or "").strip()
+        snippet_block  = (
+            f'<div class="finding-section"><label>Captured Proof / Response Snippet</label>'
+            f'<div class="code-block vector-block">{esc(raw_snippet)}</div></div>'
+            if raw_snippet
+            else ""
+        )
         safe_type      = esc(raw_type)
         safe_owasp_cwe = esc(_get_owasp_cwe(raw_type, raw_title))
         safe_impact    = esc(_get_impact(raw_type, raw_title))
@@ -784,6 +813,7 @@ def generate_html(
             <div class="finding-header">
                 <span class="finding-num">#{i}</span>
                 <span class="finding-title">{safe_title}</span>
+                <span class="verify-badge {ver_cls}">{safe_ver_status}</span>
                 <span class="severity-badge" style="background:{color}">{esc(sev)}</span>
             </div>
             <div class="finding-body">
@@ -801,6 +831,7 @@ def generate_html(
                     <label>Verification Vector / Audit Detail (escaped &mdash; safe to view)</label>
                     <div class="code-block vector-block">{safe_vector}</div>
                 </div>
+                {snippet_block}
                 <div class="finding-section">
                     <label>Evidence / Observation</label>
                     <p class="evidence-text">{safe_evidence}</p>
@@ -969,19 +1000,20 @@ def generate_html(
     --orange:#F97316; --yellow:#EAB308;
   }}
   *{{margin:0;padding:0;box-sizing:border-box}}
-  body{{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);padding:2rem;min-height:100vh;line-height:1.55}}
+  body{{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);padding:2rem;min-height:100vh;line-height:1.55;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}}
   a{{color:var(--accent)}}
 
   .report-header{{
     background:linear-gradient(135deg,#1e293b,#0f172a);
     border:1px solid var(--border);border-radius:16px;
     padding:2rem;margin-bottom:1.5rem;position:relative;overflow:hidden;
+    box-shadow:0 8px 28px rgba(2,6,23,.42),inset 0 1px 0 rgba(255,255,255,.04);
   }}
   .report-header::before{{
     content:'';position:absolute;top:0;left:0;right:0;height:3px;
     background:linear-gradient(90deg,#10B981,#3B82F6,#EAB308,#EF4444);
   }}
-  .report-header h1{{font-size:1.8rem;margin-bottom:.5rem}}
+  .report-header h1{{font-size:1.8rem;margin-bottom:.5rem;text-wrap:balance}}
   .report-meta{{color:var(--muted);font-size:.9rem;margin-top:.5rem}}
   .report-meta span{{margin-right:1.5rem}}
 
@@ -1000,12 +1032,12 @@ def generate_html(
 
   .stats-grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:1rem;margin-bottom:1.5rem}}
   .stat-card{{background:var(--surface);border:1px solid var(--border);border-radius:12px;
-    padding:1.2rem;text-align:center}}
-  .stat-num{{font-size:2.2rem;font-weight:700}}
+    padding:1.2rem;text-align:center;box-shadow:0 4px 14px rgba(2,6,23,.28),inset 0 1px 0 rgba(255,255,255,.03)}}
+  .stat-num{{font-size:2.2rem;font-weight:700;font-variant-numeric:tabular-nums}}
   .stat-label{{color:var(--muted);font-size:.8rem;margin-top:.3rem;font-weight:600;letter-spacing:.05em}}
 
-  .panel{{background:var(--surface);border:1px solid var(--border);border-radius:12px;
-    padding:1.5rem;margin-bottom:1.5rem}}
+  .panel{{background:var(--surface);border:1px solid var(--border);border-radius:14px;
+    padding:1.5rem;margin-bottom:1.5rem;box-shadow:0 4px 16px rgba(2,6,23,.32),inset 0 1px 0 rgba(255,255,255,.04)}}
   .panel-title{{font-size:.85rem;font-weight:700;color:var(--muted);
     text-transform:uppercase;letter-spacing:.1em;margin-bottom:1rem}}
 
@@ -1025,18 +1057,22 @@ def generate_html(
   .sev-label{{font-size:.8rem;font-weight:600;color:var(--muted);width:80px}}
   .sev-bar-wrap{{flex:1;background:var(--surface2);border-radius:4px;height:8px}}
   .sev-bar{{height:8px;border-radius:4px}}
-  .sev-count{{font-weight:700;width:35px;text-align:right}}
+  .sev-count{{font-weight:700;width:35px;text-align:right;font-variant-numeric:tabular-nums}}
 
   .finding-card{{background:var(--surface);border:1px solid var(--border);
     border-radius:12px;margin-bottom:1rem;overflow:hidden;
-    transition:border-color .2s}}
-  .finding-card:hover{{border-color:var(--accent)}}
+    box-shadow:0 4px 14px rgba(2,6,23,.28),inset 0 1px 0 rgba(255,255,255,.03);
+    transition:border-color 150ms cubic-bezier(.2,0,0,1)}}
   .finding-header{{display:flex;align-items:center;gap:1rem;
     padding:1rem 1.5rem;background:var(--surface2);border-bottom:1px solid var(--border)}}
-  .finding-num{{color:var(--muted);font-size:.9rem;font-weight:600;min-width:30px}}
+  .finding-num{{color:var(--muted);font-size:.9rem;font-weight:600;min-width:30px;font-variant-numeric:tabular-nums}}
   .finding-title{{flex:1;font-weight:600;font-size:1rem}}
   .severity-badge{{padding:.25rem .8rem;border-radius:20px;
     font-size:.75rem;font-weight:700;color:#fff}}
+  .verify-badge{{padding:.22rem .65rem;border-radius:20px;font-size:.72rem;font-weight:700;border:1px solid var(--border)}}
+  .verify-confirmed{{color:#34d399;background:rgba(16,185,129,.14);border-color:rgba(16,185,129,.4)}}
+  .verify-unconfirmed{{color:#fbbf24;background:rgba(234,179,8,.14);border-color:rgba(234,179,8,.4)}}
+  .verify-passive{{color:#93c5fd;background:rgba(59,130,246,.14);border-color:rgba(59,130,246,.4)}}
   .finding-body{{padding:1.5rem}}
   .finding-meta{{display:grid;grid-template-columns:repeat(4,1fr);gap:1rem;margin-bottom:1.2rem}}
   .meta-item label{{font-size:.75rem;color:var(--muted);display:block;
@@ -1061,11 +1097,24 @@ def generate_html(
 
   .toc{{display:flex;flex-wrap:wrap;gap:.5rem;margin-bottom:1rem}}
   .toc a{{
-    padding:.3rem .8rem;border-radius:8px;font-size:.8rem;font-weight:600;
+    display:inline-flex;align-items:center;min-height:40px;
+    padding:.35rem .85rem;border-radius:8px;font-size:.8rem;font-weight:600;
     text-decoration:none;border:1px solid var(--border);color:var(--muted);
-    transition:all .2s;
+    transition:border-color 150ms cubic-bezier(.2,0,0,1),color 150ms cubic-bezier(.2,0,0,1),transform 120ms cubic-bezier(.2,0,0,1);
   }}
-  .toc a:hover{{border-color:var(--accent);color:var(--accent)}}
+  .toc a:active{{transform:scale(.96)}}
+  .toc a:focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}
+  @media(hover:hover)and(pointer:fine){{
+    .finding-card:hover{{border-color:var(--accent)}}
+    .toc a:hover{{border-color:var(--accent);color:var(--accent)}}
+  }}
+  @media(pointer:coarse){{
+    .toc a{{min-height:44px}}
+  }}
+  @media(prefers-reduced-motion:reduce){{
+    .finding-card,.toc a{{transition:none}}
+    .toc a:active{{transform:none}}
+  }}
 
   .hdr-list{{display:flex;flex-wrap:wrap;gap:.4rem}}
   .hdr-badge{{padding:.25rem .6rem;border-radius:6px;font-size:.78rem;font-family:'JetBrains Mono',monospace;border:1px solid var(--border)}}
@@ -1163,6 +1212,7 @@ def export_report(
     md_path   = os.path.join(output_dir, f"report_{slug}_{ts}.md")
     html_path = os.path.join(output_dir, f"report_{slug}_{ts}.html")
     json_path = os.path.join(output_dir, f"report_{slug}_{ts}.json")
+    sarif_path = os.path.join(output_dir, f"report_{slug}_{ts}.sarif")
 
     with open(md_path, "w", encoding="utf-8") as f:
         f.write(generate_markdown(findings, target, session_notes, security_headers=security_headers, posture_report=posture_report))
@@ -1175,10 +1225,18 @@ def export_report(
             indent=2,
             default=str,
         )
+    with open(sarif_path, "w", encoding="utf-8") as f:
+        json.dump(
+            generate_sarif_report(findings, target),
+            f,
+            indent=2,
+            default=str,
+        )
 
     paths["markdown"] = md_path
     paths["html"] = html_path
     paths["json"] = json_path
+    paths["sarif"] = sarif_path
 
     # Generate platform-specific templates for top 10 findings
     top_findings = deduplicate_findings(sort_findings(findings))[:10]
@@ -1457,3 +1515,119 @@ def _get_owasp_cwe(vuln_type: str, title: str = "") -> str:
     if "header" in t or "csp" in t or "hsts" in t or "caa" in t or "security posture" in t or "security.txt" in t or "noopener" in t:
         return "A05:2021 Security Misconfiguration | CWE-693"
     return "A05:2021 Security Misconfiguration | CWE-16"
+
+
+def generate_doctor_brief(
+    findings: list[dict],
+    target: str,
+    defensive_grade: dict | None = None,
+) -> str:
+    """Generate a concise, copy-ready executive brief (Arabic + English) for academic/doctor submission."""
+    clean = deduplicate_findings(sort_findings(findings))
+    counts = {s: sum(1 for f in clean if f.get("severity") == s) for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")}
+    grade = (defensive_grade or {}).get("grade", "N/A")
+    score = (defensive_grade or {}).get("score", "N/A")
+    top = [f for f in clean if f.get("severity") in ("CRITICAL", "HIGH", "MEDIUM")][:5]
+    lines = [
+        f"BugHunter AI v2.0 — Executive Brief ({target})",
+        f"Security Grade: {grade} ({score}/100)",
+        f"Findings: {len(clean)} total | CRITICAL={counts['CRITICAL']} HIGH={counts['HIGH']} MEDIUM={counts['MEDIUM']} LOW={counts['LOW']} INFO={counts['INFO']}",
+        "",
+        "Top Priority Findings:",
+    ]
+    if top:
+        for idx, f in enumerate(top, 1):
+            lines.append(f"  {idx}. [{f.get('severity')}] {f.get('title', f.get('vuln_type'))} ({_get_owasp_cwe(f.get('vuln_type', ''), f.get('title', ''))})")
+    else:
+        lines.append("  - No Critical, High, or Medium findings detected.")
+    lines += [
+        "",
+        "ملخص سريع للعرض على الدكتور:",
+        f"- الهدف: {target} | التقييم الدفاعي: {grade} ({score}/100)",
+        f"- إجمالي الملاحظات: {len(clean)} (حرج: {counts['CRITICAL']} | عالي: {counts['HIGH']} | متوسط: {counts['MEDIUM']})",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _sarif_level(severity: str) -> str:
+    sev = str(severity or "").upper()
+    if sev in ("CRITICAL", "HIGH"):
+        return "error"
+    if sev == "MEDIUM":
+        return "warning"
+    return "note"
+
+
+def generate_sarif_report(
+    findings: list[dict],
+    target: str,
+    defensive_grade: dict | None = None,
+) -> dict:
+    """Generate a SARIF 2.1.0 compliant security report for CI/CD and GitHub Code Scanning."""
+    clean = deduplicate_findings(sort_findings(findings))
+    rules_by_id: dict[str, dict] = {}
+    results: list[dict] = []
+
+    for f in clean:
+        vtype = str(f.get("vuln_type") or "Security Finding")
+        rule_id = "BH-" + (re.sub(r"[^A-Z0-9]+", "-", vtype.upper()).strip("-") or "FINDING")
+        owasp_cwe = _get_owasp_cwe(vtype, str(f.get("title", "")))
+        if rule_id not in rules_by_id:
+            rules_by_id[rule_id] = {
+                "id": rule_id,
+                "name": vtype,
+                "shortDescription": {"text": vtype},
+                "fullDescription": {"text": f"{vtype} ({owasp_cwe})"},
+                "defaultConfiguration": {"level": _sarif_level(f.get("severity", "INFO"))},
+                "properties": {
+                    "tags": ["security", owasp_cwe],
+                },
+            }
+
+        uri = str(f.get("url") or target or "target").strip()
+        msg_title = str(f.get("title") or vtype)
+        desc = str(f.get("description") or "")
+        message = f"{msg_title}: {desc}" if desc and desc != msg_title else msg_title
+        results.append(
+            {
+                "ruleId": rule_id,
+                "level": _sarif_level(f.get("severity", "INFO")),
+                "message": {"text": message},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": uri},
+                        }
+                    }
+                ],
+                "properties": {
+                    "severity": str(f.get("severity", "INFO")).upper(),
+                    "cvss_score": f.get("cvss_score", 0.0),
+                    "owasp_cwe": owasp_cwe,
+                },
+            }
+        )
+
+    run_props: dict = {"target": target}
+    if isinstance(defensive_grade, dict):
+        run_props["defensive_grade"] = defensive_grade
+
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "BugHunter AI",
+                        "version": "2.0",
+                        "informationUri": "https://github.com/abdelrahman-abouzed/bughunter-ai",
+                        "rules": list(rules_by_id.values()),
+                    }
+                },
+                "invocations": [{"executionSuccessful": True}],
+                "results": results,
+                "properties": run_props,
+            }
+        ],
+    }

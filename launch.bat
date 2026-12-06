@@ -10,19 +10,6 @@ echo Starting BugHunter AI v2.0...
 
 set "EXIT_CODE=1"
 
-if exist "C:\Program Files\Python312\python.exe" (
-    "C:\Program Files\Python312\python.exe" "%~dp0main.py"
-    set "EXIT_CODE=!errorlevel!"
-    goto :check_exit
-)
-
-py -3.12 --version >nul 2>nul
-if not errorlevel 1 (
-    py -3.12 "%~dp0main.py"
-    set "EXIT_CODE=!errorlevel!"
-    goto :check_exit
-)
-
 if exist "C:\Program Files\Python311\python.exe" (
     "C:\Program Files\Python311\python.exe" "%~dp0main.py"
     set "EXIT_CODE=!errorlevel!"
@@ -36,16 +23,16 @@ if not errorlevel 1 (
     goto :check_exit
 )
 
-where py >nul 2>nul
+where python >nul 2>nul
 if not errorlevel 1 (
-    py -3 "%~dp0main.py"
+    python "%~dp0main.py"
     set "EXIT_CODE=!errorlevel!"
     goto :check_exit
 )
 
-where python >nul 2>nul
+where py >nul 2>nul
 if not errorlevel 1 (
-    python "%~dp0main.py"
+    py -3 "%~dp0main.py"
     set "EXIT_CODE=!errorlevel!"
     goto :check_exit
 )

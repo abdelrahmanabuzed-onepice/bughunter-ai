@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from modules.recon.posture_audit import compute_security_score, _score_to_grade, audit_html_assets
 from modules.intel.nvd_cve import _parse_cve
 from modules.intel.free_apis import query_virustotal_domain, query_abuseipdb, run_free_intel_apis
-from modules.reporter import generate_html, generate_json_report, _get_owasp_cwe
+from modules.reporter import generate_html, generate_json_report, _get_owasp_cwe, generate_doctor_brief
 
 
 def test_score_to_grade_boundaries():
@@ -107,3 +107,11 @@ def test_free_apis_disabled_without_keys(monkeypatch):
     assert res["abuseipdb"]["enabled"] is False
     assert query_virustotal_domain("example.com", "")["enabled"] is False
     assert query_abuseipdb("example.com", "")["enabled"] is False
+
+
+def test_generate_doctor_brief_bilingual():
+    findings = [{"vuln_type": "Security Posture", "severity": "HIGH", "title": "Expired TLS Certificate"}]
+    brief = generate_doctor_brief(findings, "https://example.com", {"grade": "B", "score": 78})
+    assert "Security Grade: B (78/100)" in brief
+    assert "Expired TLS Certificate" in brief
+    assert "ملخص سريع للعرض على الدكتور:" in brief

@@ -11,10 +11,11 @@ Covers:
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import sys
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import requests
 
@@ -87,6 +88,14 @@ _SENSITIVE_ENDPOINT_KEYWORDS = (
 )
 
 _API_OR_HEALTH_PATHS = ("swagger.json", "openapi.json", "actuator/health")
+_SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>(.*?)</script>", re.IGNORECASE | re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+_DOM_SOURCE_RE = re.compile(
+    r"\b(?:location\.(?:search|hash|href)|document\.(?:URL|documentURI|referrer)|window\.name)\b"
+)
+_DOM_SINK_RE = re.compile(
+    r"\.(?:innerHTML|outerHTML)\s*=|\bdocument\.(?:write|writeln)\s*\(|\b(?:eval|Function)\s*\("
+)
 
 
 def get_headers() -> dict[str, str]:
@@ -314,11 +323,146 @@ def audit_http_methods(base_url: str, callback=None) -> list[dict]:
     return findings
 
 
+def _safe_status(resp) -> int | None:
+    """Return integer HTTP status code from a response object, or None."""
+    sc = getattr(resp, "status_code", None)
+    return sc if isinstance(sc, int) and not isinstance(sc, bool) else None
+
+
+def _format_probe_url(url: str, params: dict) -> str:
+    """Build full URL combining any existing query parameters with probe params."""
+    if not params:
+        return url
+    parts = urlsplit(url)
+    merged = dict(parse_qsl(parts.query, keep_blank_values=True))
+    merged.update({str(k): str(v) for k, v in params.items()})
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(merged), parts.fragment))
+
+
+_LOCAL_IPV4_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+)
+_LOCAL_IPV6_NETS = (
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+_IPV6_RE = re.compile(
+    r"(?<![A-Za-z0-9:.])"
+    r"(?:(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{0,4}|"
+    r"(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|"
+    r"::(?:ffff:(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)|"
+    r"(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}|1))"
+    r"(?![A-Za-z0-9:.])"
+)
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}://)([^/\s@?#]+@)")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)("
+    r"\b(?:proxy-)?authorization\s*:\s*(?:(?:bearer|basic|token)\s+)?"
+    r"|\b(?:x-api-key|api-key)\s*:\s*"
+    r"|\b(?:bearer|token)\s+"
+    r")(?!\[REDACTED\b|(?:bearer|basic|token)\s+\[REDACTED\b)([^\s,;'\"]+)"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)(\b(?:x-api-key|x-goog-api-key|apikey|api[_-]?key|access_token|auth_token|client_secret|token|secret(?:_key)?|password|passwd|pwd|auth)\s*[:=]\s*[\"']?)"
+    r"(?!\[REDACTED\b)([^\s,;'\"]+)"
+)
+_TOKEN_RE = re.compile(
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9]{16,}|"
+    r"pplx-[A-Za-z0-9]{16,}|nvapi-[A-Za-z0-9_-]{16,}|csk-[A-Za-z0-9]{16,}|"
+    r"AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9._-]{16,}|hf_[A-Za-z0-9]{12,}|"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{12,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16})\b"
+)
+_WIN_USER_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/:*?\"<>|\r\n]+)",
+    re.IGNORECASE,
+)
+
+
+def _is_local_ip_addr(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return any(addr.ipv4_mapped in net for net in _LOCAL_IPV4_NETS)
+        return any(addr in net for net in _LOCAL_IPV6_NETS)
+    return any(addr in net for net in _LOCAL_IPV4_NETS)
+
+
+def _scrub_public_ips(text: str) -> str:
+    """Redact URL credentials, auth/KV tokens, Windows user paths, and public IPv4/IPv6 idempotently."""
+    if not text:
+        return text
+
+    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _SECRET_KV_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+
+    def _repl_v6(match: re.Match) -> str:
+        raw = match.group(0)
+        try:
+            addr = ipaddress.IPv6Address(raw.strip("[]").split("%", 1)[0])
+        except ValueError:
+            return raw
+        return raw if _is_local_ip_addr(addr) else "[REDACTED-IP]"
+
+    def _repl_v4(match: re.Match) -> str:
+        raw = match.group(0)
+        try:
+            addr = ipaddress.IPv4Address(raw)
+        except ValueError:
+            return raw
+        return raw if _is_local_ip_addr(addr) else "[REDACTED-IP]"
+
+    cleaned = _IPV6_RE.sub(_repl_v6, cleaned)
+    return _IPV4_RE.sub(_repl_v4, cleaned)
+
+
+def _build_evidence_snippet(text: str, marker: str, radius: int = 80) -> str:
+    """Extract a single-line bounded excerpt around the matched token for report proof."""
+    if not text:
+        return ""
+    idx = text.lower().find((marker or "").lower())
+    if idx == -1:
+        compact = " ".join(text[: radius * 2].split())
+        snippet = f"{compact}..." if len(text) > radius * 2 else compact
+        return _scrub_public_ips(snippet)
+    start = max(0, idx - radius)
+    end = min(len(text), idx + len(marker) + radius)
+    excerpt = " ".join(text[start:end].split())
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(text) else ""
+    return _scrub_public_ips(f"{prefix}{excerpt}{suffix}")
+
+
 def audit_error_disclosure(url: str, params: dict, callback=None) -> list[dict]:
-    """Send benign boundary inputs to detect verbose database/framework stack trace disclosure."""
+    """Send benign boundary inputs with baseline differential comparison to verify verbose errors."""
     findings: list[dict] = []
     if not params:
         return findings
+
+    baseline_ok = False
+    baseline_status: int | None = None
+    baseline_body = ""
+    try:
+        base_resp = requests.get(
+            url,
+            params=params,
+            headers=get_headers(),
+            timeout=_timeout(),
+            verify=_verify_ssl(),
+        )
+        baseline_ok = True
+        baseline_status = _safe_status(base_resp)
+        baseline_body = (getattr(base_resp, "text", None) or "").lower()
+    except Exception:
+        pass
 
     for param in params:
         param_flagged = False
@@ -334,17 +478,36 @@ def audit_error_disclosure(url: str, params: dict, callback=None) -> list[dict]:
                     timeout=_timeout(),
                     verify=_verify_ssl(),
                 )
-                body = (resp.text or "").lower()
+                raw_body = getattr(resp, "text", None) or ""
+                body = raw_body.lower()
+                probe_status = _safe_status(resp)
                 for pattern in ERROR_PATTERNS:
                     if pattern in body:
+                        if baseline_ok and pattern in baseline_body:
+                            continue
+                        excerpt = _build_evidence_snippet(raw_body, pattern)
+                        ver_status = (
+                            "Confirmed (Baseline Diff)"
+                            if baseline_ok
+                            else "Unconfirmed (No Baseline Response)"
+                        )
+                        base_s = str(baseline_status) if baseline_status is not None else "?"
+                        probe_s = str(probe_status) if probe_status is not None else "?"
+                        diff_summary = (
+                            f"HTTP {base_s} (baseline clean) -> HTTP {probe_s} (triggered '{pattern}')"
+                            if baseline_ok
+                            else f"HTTP {probe_s} matched '{pattern}' (baseline unreachable)"
+                        )
                         _emit(
                             {
                                 "type": "Verbose Error / Stack Trace Disclosure",
                                 "severity": "MEDIUM",
-                                "url": url,
+                                "url": _format_probe_url(url, test_params),
                                 "parameter": param,
                                 "payload": boundary,
-                                "evidence": f"Verbose error pattern disclosed: '{pattern}'",
+                                "evidence": f"Verbose error pattern disclosed: '{pattern}' ({diff_summary})",
+                                "verification_status": ver_status,
+                                "evidence_snippet": f"{diff_summary} | Snippet: {excerpt}",
                                 "cvss": 5.3,
                             },
                             findings,
@@ -356,6 +519,40 @@ def audit_error_disclosure(url: str, params: dict, callback=None) -> list[dict]:
                 pass
 
     return findings
+
+
+def classify_reflection_context(html: str, marker: str) -> str:
+    """Classify the highest-risk HTML context in which *marker* appears."""
+    if not html or not marker or marker not in html:
+        return "none"
+
+    contexts: list[str] = []
+    for match in re.finditer(re.escape(marker), html):
+        pos = match.start()
+        if any(sc.start(1) <= pos <= sc.end(1) for sc in _SCRIPT_BLOCK_RE.finditer(html)):
+            contexts.append("script_tag")
+        elif any(cm.start(1) <= pos <= cm.end(1) for cm in _HTML_COMMENT_RE.finditer(html)):
+            contexts.append("html_comment")
+        else:
+            lt = html.rfind("<", 0, pos)
+            gt = html.rfind(">", 0, pos)
+            contexts.append("attribute" if (lt != -1 and gt < lt) else "html_body")
+
+    for priority in ("script_tag", "attribute", "html_body", "html_comment"):
+        if priority in contexts:
+            return priority
+    return "html_body"
+
+
+def _has_strict_inline_csp(headers: dict) -> bool:
+    csp = ""
+    for k, v in (headers or {}).items():
+        if str(k).lower() == "content-security-policy":
+            csp = str(v).lower()
+            break
+    if not csp:
+        return False
+    return ("script-src" in csp or "default-src" in csp) and "'unsafe-inline'" not in csp
 
 
 def audit_input_reflection(url: str, params: dict, callback=None) -> list[dict]:
@@ -376,16 +573,32 @@ def audit_input_reflection(url: str, params: dict, callback=None) -> list[dict]:
             )
             ctype = (resp.headers.get("Content-Type") or "").lower()
             is_html_or_unknown = ("json" not in ctype) and ("html" in ctype or ctype == "")
-            if is_html_or_unknown and AUDIT_REFLECTION_MARKER in (resp.text or ""):
+            body = resp.text or ""
+            if is_html_or_unknown and AUDIT_REFLECTION_MARKER in body:
+                ctx = classify_reflection_context(body, AUDIT_REFLECTION_MARKER)
+                strict_csp = _has_strict_inline_csp(getattr(resp, "headers", {}) or {})
+                csp_note = "CSP restricts inline scripts" if strict_csp else "No strict inline CSP detected"
+                sev = "LOW" if (ctx == "html_comment" or strict_csp) else "MEDIUM"
+                cvss = 3.7 if sev == "LOW" else 6.1
+                probe_status = _safe_status(resp)
+                excerpt = _build_evidence_snippet(body, AUDIT_REFLECTION_MARKER)
                 _emit(
                     {
                         "type": "Unencoded Input Reflection",
-                        "severity": "MEDIUM",
-                        "url": url,
+                        "severity": sev,
+                        "url": _format_probe_url(url, test_params),
                         "parameter": param,
                         "payload": AUDIT_REFLECTION_MARKER,
-                        "evidence": "Benign marker reflected unencoded in HTML response",
-                        "cvss": 6.1,
+                        "context": ctx,
+                        "evidence": (
+                            f"Benign marker reflected unencoded in {ctx} context ({csp_note})"
+                        ),
+                        "verification_status": "Verified (HTML Context Reflection)",
+                        "evidence_snippet": (
+                            f"HTTP {probe_status if probe_status is not None else '?'} | "
+                            f"Context: {ctx} | Snippet: {excerpt}"
+                        ),
+                        "cvss": cvss,
                     },
                     findings,
                     callback,
@@ -421,18 +634,20 @@ def audit_redirect_validation(url: str, params: dict, callback=None) -> list[dic
             if isinstance(status_code, int) and not (300 <= status_code < 400):
                 continue
             loc = (resp.headers.get("Location", "") or "").strip()
-            loc_host = (urlparse(loc).hostname or "").lower()
+            loc_host = (urlparse(loc).hostname or "").strip(".").lower()
             if not loc_host and loc and not loc.startswith(("/", "?", "#")) and "://" not in loc:
-                loc_host = (urlparse(f"https://{loc}").hostname or "").lower()
+                loc_host = (urlparse(f"https://{loc}").hostname or "").strip(".").lower()
             if loc_host == "example.invalid" or loc_host.endswith(".example.invalid"):
                 _emit(
                     {
                         "type": "Unvalidated Redirect",
                         "severity": "MEDIUM",
-                        "url": url,
+                        "url": _scrub_public_ips(_format_probe_url(url, test_params)),
                         "parameter": param,
                         "payload": SAFE_REDIRECT_TARGET,
-                        "evidence": f"Redirects to: {loc}",
+                        "evidence": _scrub_public_ips(f"Redirects to: {loc}"),
+                        "verification_status": "Confirmed (Location Header Redirect)",
+                        "evidence_snippet": _scrub_public_ips(f"HTTP {status_code if isinstance(status_code, int) else '3xx'} Location: {loc}"),
                         "cvss": 6.1,
                     },
                     findings,
@@ -458,6 +673,7 @@ def audit_security_rules(
 
     # 1. Directory listing enabled
     if "index of /" in lower_body or "directory listing for /" in lower_body:
+        dir_marker = "index of /" if "index of /" in lower_body else "directory listing for /"
         _emit(
             {
                 "type": "Directory Listing Enabled",
@@ -466,6 +682,8 @@ def audit_security_rules(
                 "parameter": "",
                 "payload": "",
                 "evidence": "Response body exposes an automatic directory index listing.",
+                "verification_status": "Verified in Baseline Response",
+                "evidence_snippet": _build_evidence_snippet(text, dir_marker),
                 "cvss": 5.3,
             },
             findings,
@@ -483,6 +701,8 @@ def audit_security_rules(
                     "parameter": "",
                     "payload": "",
                     "evidence": f"Baseline response contains error disclosure pattern: '{pattern}'",
+                    "verification_status": "Verified in Baseline Response",
+                    "evidence_snippet": _build_evidence_snippet(text, pattern),
                     "cvss": 5.3,
                 },
                 findings,
@@ -503,6 +723,8 @@ def audit_security_rules(
                     "parameter": "",
                     "payload": "",
                     "evidence": f"Sensitive endpoint lacks `Cache-Control: no-store` (got: `{hdrs.get('cache-control', 'absent')}`).",
+                    "verification_status": "Passive Observation (Header Verified)",
+                    "evidence_snippet": f"Cache-Control: {hdrs.get('cache-control', '<absent>')}",
                     "cvss": 3.1,
                 },
                 findings,
@@ -532,10 +754,39 @@ def audit_security_rules(
                     "parameter": "",
                     "payload": "",
                     "evidence": f"Header advertises legacy/EOL software version: `{outdated_match}`",
+                    "verification_status": "Passive Observation (Header Verified)",
+                    "evidence_snippet": f"Observed headers: {outdated_match}",
                     "cvss": 4.3,
                 },
                 findings,
                 callback,
             )
 
+    # 5. Passive client-side DOM source+sink taint pattern audit
+    findings.extend(audit_dom_sinks(url, text, callback=callback))
+    return findings
+
+
+def audit_dom_sinks(url: str, body: str, callback=None) -> list[dict]:
+    """Passively detect co-occurring untrusted DOM sources and unsafe sinks in inline scripts."""
+    findings: list[dict] = []
+    for match in _SCRIPT_BLOCK_RE.finditer(body or ""):
+        script_code = match.group(1) or ""
+        src = _DOM_SOURCE_RE.search(script_code)
+        sink = _DOM_SINK_RE.search(script_code)
+        if src and sink:
+            finding = {
+                "type": "Potential DOM Source-to-Sink Pattern",
+                "severity": "MEDIUM",
+                "url": url,
+                "parameter": "",
+                "payload": "",
+                "evidence": (
+                    f"Inline script references DOM source `{src.group(0)}` and sink "
+                    f"`{sink.group(0).strip()}`; prefer textContent or strict sanitization."
+                ),
+                "cvss": 5.4,
+            }
+            _emit(finding, findings, callback)
+            break
     return findings

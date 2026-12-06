@@ -4,19 +4,111 @@ Optional Free Threat Intelligence APIs (v2.0)
 - VirusTotal v3 domain reputation (requires free virustotal_key)
 - AbuseIPDB IP reputation (requires free abuseipdb_key)
 - GreyNoise Community IP classification (requires free greynoise_key)
-All calls are strictly opt-in, passive, read-only, and fail-safe.
+All calls are strictly opt-in, passive, read-only, private-target-guarded, and concurrent.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import ipaddress
 import socket
+import threading
+import time
 from typing import Any
+from urllib.parse import urlparse
 import requests
+
+from modules.scanner.scanner import _scrub_public_ips
+
+_INTERNAL_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".home", ".corp", ".intranet")
+_CLOUD_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data"})
+_INTEL_LOCK = threading.RLock()
+_INTEL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_INTEL_CACHE_TTL = 900.0  # 15 minutes
+
+
+def _extract_clean_host(target: str) -> str:
+    """Extract lowercase hostname cleanly from a raw domain, host:port, or full URL."""
+    raw = (target or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        host = (urlparse(raw).hostname or "").strip().lower().rstrip(".")
+        return host
+    parsed = urlparse(f"https://{raw}")
+    if parsed.hostname:
+        return parsed.hostname.strip().lower().rstrip(".")
+    return raw.split(":", 1)[0].split("/", 1)[0].strip().lower().rstrip(".")
+
+
+def _is_private_or_internal(host: str) -> bool:
+    """Return True if *host* is localhost, private LAN/CGNAT/loopback/link-local, or internal suffix."""
+    clean = (host or "").strip().lower().rstrip(".")
+    if not clean:
+        return True
+    if clean == "localhost" or clean in _CLOUD_METADATA_HOSTS or any(clean.endswith(sfx) for sfx in _INTERNAL_SUFFIXES):
+        return True
+    try:
+        addr = ipaddress.ip_address(clean.strip("[]"))
+        if (
+            addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_unspecified
+        ):
+            return True
+        if addr.version == 4:
+            if (
+                addr in ipaddress.ip_network("10.0.0.0/8")
+                or addr in ipaddress.ip_network("172.16.0.0/12")
+                or addr in ipaddress.ip_network("192.168.0.0/16")
+                or addr in ipaddress.ip_network("100.64.0.0/10")
+            ):
+                return True
+        elif addr.is_private:
+            return True
+        return False
+    except ValueError:
+        return "." not in clean
+
+
+def _resolves_to_private(host: str) -> bool:
+    """Return True only if hostname actively resolves to a private/loopback/metadata IP."""
+    try:
+        ip = socket.gethostbyname(host)
+        return _is_private_or_internal(ip)
+    except OSError:
+        return False
+
+
+def _scrub_intel_error(err: Any, secret: str = "") -> str:
+    msg = str(err or "")
+    if secret:
+        msg = msg.replace(secret, "[REDACTED]")
+    return _scrub_public_ips(msg)
+
+
+def _cache_get(key: str) -> dict[str, Any] | None:
+    now = time.time()
+    with _INTEL_LOCK:
+        entry = _INTEL_CACHE.get(key)
+        if entry and (now - entry[0]) < _INTEL_CACHE_TTL:
+            return copy.deepcopy(entry[1])
+    return None
+
+
+def _cache_set(key: str, value: dict[str, Any]) -> None:
+    with _INTEL_LOCK:
+        _INTEL_CACHE[key] = (time.time(), copy.deepcopy(value))
 
 
 def query_urlscan(domain: str, api_key: str = "", timeout: float = 8.0) -> dict[str, Any]:
-    """Query urlscan.io public search API for domain intelligence."""
-    host = domain.split(":")[0].lower()
+    """Query urlscan.io public search API for external domain intelligence."""
+    host = _extract_clean_host(domain)
+    if _is_private_or_internal(host) or _resolves_to_private(host):
+        return {"enabled": False, "reason": "Private or internal target blocked from external lookup"}
+
     headers = {"User-Agent": "BugHunterAI/2.0"}
     if api_key:
         headers["API-Key"] = api_key
@@ -43,14 +135,17 @@ def query_urlscan(domain: str, api_key: str = "", timeout: float = 8.0) -> dict[
             "score": verdicts.get("score", 0),
         }
     except Exception as exc:
-        return {"enabled": True, "error": str(exc)}
+        return {"enabled": True, "error": _scrub_intel_error(exc, api_key)}
 
 
 def query_virustotal_domain(domain: str, api_key: str, timeout: float = 8.0) -> dict[str, Any]:
     """Query VirusTotal v3 domain report using a free API key."""
     if not api_key:
         return {"enabled": False, "reason": "No VirusTotal API key configured"}
-    host = domain.split(":")[0].lower()
+    host = _extract_clean_host(domain)
+    if _is_private_or_internal(host) or _resolves_to_private(host):
+        return {"enabled": False, "reason": "Private or internal target blocked from external lookup"}
+
     try:
         resp = requests.get(
             f"https://www.virustotal.com/api/v3/domains/{host}",
@@ -70,16 +165,22 @@ def query_virustotal_domain(domain: str, api_key: str, timeout: float = 8.0) -> 
             "categories": list((attrs.get("categories") or {}).values())[:5],
         }
     except Exception as exc:
-        return {"enabled": True, "error": str(exc)}
+        return {"enabled": True, "error": _scrub_intel_error(exc, api_key)}
 
 
 def query_abuseipdb(domain: str, api_key: str, timeout: float = 8.0) -> dict[str, Any]:
     """Resolve domain IP and query AbuseIPDB using a free API key."""
     if not api_key:
         return {"enabled": False, "reason": "No AbuseIPDB API key configured"}
-    host = domain.split(":")[0].lower()
+    host = _extract_clean_host(domain)
+    if _is_private_or_internal(host):
+        return {"enabled": False, "reason": "Private or internal target blocked from external lookup"}
+
     try:
         ip = socket.gethostbyname(host)
+        if _is_private_or_internal(ip):
+            return {"enabled": False, "reason": "Resolved IP is private/internal; blocked from external lookup"}
+
         resp = requests.get(
             "https://api.abuseipdb.com/api/v2/check",
             params={"ipAddress": ip, "maxAgeInDays": 90},
@@ -98,16 +199,22 @@ def query_abuseipdb(domain: str, api_key: str, timeout: float = 8.0) -> dict[str
             "country": data.get("countryCode", ""),
         }
     except Exception as exc:
-        return {"enabled": True, "error": str(exc)}
+        return {"enabled": True, "error": _scrub_intel_error(exc, api_key)}
 
 
 def query_greynoise(domain: str, api_key: str, timeout: float = 8.0) -> dict[str, Any]:
     """Resolve domain IP and query GreyNoise Community API using a free API key."""
     if not api_key:
         return {"enabled": False, "reason": "No GreyNoise API key configured"}
-    host = domain.split(":")[0].lower()
+    host = _extract_clean_host(domain)
+    if _is_private_or_internal(host):
+        return {"enabled": False, "reason": "Private or internal target blocked from external lookup"}
+
     try:
         ip = socket.gethostbyname(host)
+        if _is_private_or_internal(ip):
+            return {"enabled": False, "reason": "Resolved IP is private/internal; blocked from external lookup"}
+
         resp = requests.get(
             f"https://api.greynoise.io/v3/community/{ip}",
             headers={
@@ -141,50 +248,98 @@ def query_greynoise(domain: str, api_key: str, timeout: float = 8.0) -> dict[str
             }
         return {"enabled": True, "ip": ip, "error": f"HTTP {resp.status_code}"}
     except Exception as exc:
-        return {"enabled": True, "error": str(exc)}
+        return {"enabled": True, "error": _scrub_intel_error(exc, api_key)}
 
 
-def run_free_intel_apis(domain: str, cfg: dict[str, Any]) -> dict[str, Any]:
-    """Run all configured/public free threat-intel APIs for a domain."""
+def run_free_intel_apis(
+    domain: str,
+    cfg: dict[str, Any],
+    use_cache: bool | None = None,
+) -> dict[str, Any]:
+    """Run all configured/public free threat-intel APIs concurrently for an external domain."""
+    clean_host = _extract_clean_host(domain)
+    if _is_private_or_internal(clean_host):
+        blocked = {"enabled": False, "reason": "Private or internal target blocked from external lookup"}
+        return {
+            "urlscan": dict(blocked),
+            "virustotal": dict(blocked),
+            "abuseipdb": dict(blocked),
+            "greynoise": dict(blocked),
+            "findings": [],
+        }
+
+    cache_enabled = bool(cfg.get("use_intel_cache", False)) if use_cache is None else bool(use_cache)
+    cache_key = (
+        f"{clean_host}:"
+        f"us={int(bool(cfg.get('urlscan_key')))}:"
+        f"vt={int(bool(cfg.get('virustotal_key')))}:"
+        f"ab={int(bool(cfg.get('abuseipdb_key')))}:"
+        f"gn={int(bool(cfg.get('greynoise_key')))}"
+    )
+    if cache_enabled:
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_us = pool.submit(query_urlscan, clean_host, api_key=cfg.get("urlscan_key", ""))
+        f_vt = pool.submit(query_virustotal_domain, clean_host, api_key=cfg.get("virustotal_key", ""))
+        f_ab = pool.submit(query_abuseipdb, clean_host, api_key=cfg.get("abuseipdb_key", ""))
+        f_gn = pool.submit(query_greynoise, clean_host, api_key=cfg.get("greynoise_key", ""))
+        us = f_us.result()
+        vt = f_vt.result()
+        ab = f_ab.result()
+        gn = f_gn.result()
+
     out: dict[str, Any] = {
-        "urlscan": query_urlscan(domain, api_key=cfg.get("urlscan_key", "")),
-        "virustotal": query_virustotal_domain(domain, api_key=cfg.get("virustotal_key", "")),
-        "abuseipdb": query_abuseipdb(domain, api_key=cfg.get("abuseipdb_key", "")),
-        "greynoise": query_greynoise(domain, api_key=cfg.get("greynoise_key", "")),
+        "urlscan": us,
+        "virustotal": vt,
+        "abuseipdb": ab,
+        "greynoise": gn,
         "findings": [],
     }
 
-    vt = out["virustotal"]
+    if us.get("enabled") and not us.get("error") and us.get("malicious") is True:
+        out["findings"].append({
+            "vuln_type": "Threat Intelligence",
+            "severity": "MEDIUM",
+            "title": f"urlscan.io Flagged Domain Malicious (score={us.get('score', 0)})",
+            "description": f"Latest urlscan.io verdict marked {clean_host} as malicious (last_scan={us.get('last_scan', 'N/A')}).",
+            "url": f"https://{clean_host}",
+            "cvss_score": 5.3,
+        })
+
     if vt.get("enabled") and not vt.get("error") and (vt.get("malicious", 0) > 0 or vt.get("suspicious", 0) > 0):
         out["findings"].append({
             "vuln_type": "Threat Intelligence",
             "severity": "MEDIUM" if vt.get("malicious", 0) > 0 else "LOW",
             "title": f"VirusTotal Flagged Domain ({vt.get('malicious', 0)} malicious, {vt.get('suspicious', 0)} suspicious)",
             "description": f"VirusTotal reputation={vt.get('reputation', 0)}; categories={vt.get('categories', [])}.",
-            "url": f"https://{domain}",
+            "url": f"https://{clean_host}",
             "cvss_score": 5.0 if vt.get("malicious", 0) > 0 else 3.0,
         })
 
-    ab = out["abuseipdb"]
     if ab.get("enabled") and not ab.get("error") and ab.get("abuse_confidence_score", 0) >= 25:
         out["findings"].append({
             "vuln_type": "Threat Intelligence",
             "severity": "LOW",
             "title": f"AbuseIPDB Confidence {ab.get('abuse_confidence_score')}% ({ab.get('total_reports', 0)} reports)",
             "description": f"Hosting IP ({ab.get('isp', 'Unknown')}, {ab.get('country', '')}) has prior abuse reports.",
-            "url": f"https://{domain}",
+            "url": f"https://{clean_host}",
             "cvss_score": 3.5,
         })
 
-    gn = out["greynoise"]
     if gn.get("enabled") and not gn.get("error") and str(gn.get("classification", "")).lower() == "malicious":
         out["findings"].append({
             "vuln_type": "Threat Intelligence",
             "severity": "MEDIUM",
             "title": f"GreyNoise Classified Hosting IP as Malicious ({gn.get('name') or 'Unknown'})",
             "description": f"GreyNoise observed scanning/malicious activity for hosting IP (last_seen={gn.get('last_seen', 'N/A')}). {gn.get('message', '')}".strip(),
-            "url": f"https://{domain}",
+            "url": f"https://{clean_host}",
             "cvss_score": 5.5,
         })
+
+    if cache_enabled and not any("error" in out[k] for k in ("urlscan", "virustotal", "abuseipdb", "greynoise")):
+        _cache_set(cache_key, out)
 
     return out

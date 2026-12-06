@@ -1,13 +1,15 @@
 """
-BugHunter AI v2.0 -- Main Entry Point
-Defensive Security Auditing Workstation supporting Desktop GUI (default)
-and headless CLI mode (--target).
+BugHunter AI -- Main Entry Point
+Defensive Security Auditing Workstation supporting Desktop GUI (default),
+headless CLI mode (--target), and the XSS Hunter bot (--xss).
 """
 
 import argparse
 import io
 import os
+import re
 import sys
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -38,8 +40,88 @@ def _print_done(res: dict):
         f"{grade_line}\n"
         f"  HTML: {res.get('html')}\n"
         f"  MD:   {res.get('md')}\n"
-        f"  JSON: {res.get('json')}"
+        f"  JSON: {res.get('json')}\n"
+        f"  SARIF:{res.get('sarif')}"
     )
+
+
+def run_xss_cli(args):
+    """Headless XSS Hunter bot: subdomains -> crawl -> test -> report."""
+    from modules.scanner.xss_hunter import run_xss_hunt
+    from config import config as app_config
+
+    proof_url = args.xss_proof_url or str(
+        app_config.get("xss_proof_url") or "https://www.google.com"
+    )
+
+    targets = [t.strip() for t in re.split(r"[,\s]+", args.xss or "") if t.strip()]
+    if args.xss_file:
+        try:
+            with open(args.xss_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        targets.append(line)
+        except OSError as e:
+            print(f"[!] Cannot read targets file: {e}")
+            sys.exit(1)
+    if not targets:
+        print("[!] No XSS targets given (--xss or --xss-file)")
+        sys.exit(1)
+
+    out_dir = args.out or os.path.join(os.path.dirname(__file__), "reports")
+    run_id = datetime.now().strftime("xss_%Y%m%d_%H%M%S")
+    bot_dir = os.path.join(out_dir, run_id)
+
+    print(f"[XSS Hunter] Targets ({len(targets)}): {', '.join(targets)}")
+    print(f"[XSS Hunter] Output: {bot_dir}")
+    print(f"[XSS Hunter] Proof URL: {proof_url}")
+
+    def _log(msg, lvl="info"):
+        print(f"  [{lvl.upper()}] {msg}")
+
+    def _finding(f):
+        mark = "CONFIRMED" if f.get("confirmed") else "reflected"
+        print(f"  [XSS] [{f.get('severity')}] {f.get('title')} -> {mark}")
+        if f.get("poc_url"):
+            print(f"        PoC: {f['poc_url'][:140]}")
+        exp = f.get("exploit") or {}
+        if exp.get("marker"):
+            state = "verified" if exp.get("verified") else "fired"
+            print(f"        Exploit marker: {exp['marker']} ({state}) -> {exp.get('marked_proof_url', '')[:120]}")
+
+    agg = run_xss_hunt(
+        targets=targets,
+        output_dir=bot_dir,
+        cfg={
+            "delay": args.xss_delay,
+            "max_pages": args.xss_max_pages,
+            "max_depth": args.xss_max_depth,
+            "max_params": args.xss_max_params,
+            "confirm": not args.xss_no_confirm,
+            "auto_exploit": not args.xss_no_exploit,
+            "proof_url": proof_url,
+            "timeout": 10,
+            "verify_ssl": False,
+        },
+        on_log=_log,
+        on_finding=_finding,
+        on_phase=lambda pid, tgt=None: print(f"  [PHASE] {pid}" + (f": {tgt}" if tgt else "")),
+    )
+
+    results = agg.get("results", []) if isinstance(agg, dict) else []
+    all_f = [f for r in results for f in r.get("findings", [])]
+    confirmed = sum(1 for f in all_f if f.get("confirmed"))
+    browser_conf = sum(
+        1 for f in all_f
+        if f.get("confirmed") and str(f.get("context", "")).lower() != "redirect"
+    )
+    paths = agg.get("report_paths", {}) if isinstance(agg, dict) else {}
+    print("\n[XSS Hunter DONE]")
+    print(f"  Targets: {len(results)} · Findings: {len(all_f)} · "
+          f"Confirmed: {confirmed} (browser: {browser_conf})")
+    for k, v in paths.items():
+        print(f"  {k.upper()}: {v}")
 
 
 def run_cli(args):
@@ -96,7 +178,44 @@ def main():
         "--out",
         help="Custom output directory for assessment reports",
     )
+
+    # ── XSS Hunter bot mode ──
+    parser.add_argument(
+        "--xss",
+        metavar="TARGETS",
+        help="XSS Hunter bot: comma/space-separated company domains or URLs "
+             "(e.g. --xss 'company.com, api.company.com')",
+    )
+    parser.add_argument(
+        "--xss-file",
+        metavar="FILE",
+        help="File with one target per line for the XSS Hunter bot",
+    )
+    parser.add_argument("--xss-max-pages", type=int, default=40,
+                        help="Max pages crawled per live host (default: 40)")
+    parser.add_argument("--xss-max-depth", type=int, default=3,
+                        help="Max crawl depth (default: 3)")
+    parser.add_argument("--xss-max-params", type=int, default=60,
+                        help="Max parameterized URLs tested per host (default: 60)")
+    parser.add_argument("--xss-delay", type=float, default=0.2,
+                        help="Politeness delay in seconds between requests (default: 0.2)")
+    parser.add_argument(
+        "--xss-proof-url",
+        default=None,
+        metavar="URL",
+        help="Execution-proof URL the benign JS redirects to "
+             "(default: config xss_proof_url / https://www.google.com)",
+    )
+    parser.add_argument("--xss-no-confirm", action="store_true",
+                        help="Disable headless-browser execution proof (JS redirect to the proof URL)")
+    parser.add_argument("--xss-no-exploit", action="store_true",
+                        help="Disable the automatic exploit marker (unique redirect "
+                             "beacon fired + verified on CRITICAL findings)")
     args = parser.parse_args()
+
+    if args.xss or args.xss_file:
+        run_xss_cli(args)
+        return
 
     if args.target:
         run_cli(args)

@@ -822,3 +822,439 @@ def test_redirect_validation_ignores_safe_same_origin_query_echo(monkeypatch):
 
     assert scanner.audit_redirect_validation("https://example.com/go", {"next": "/home"}) == []
 
+
+def test_generate_sarif_report_and_export(tmp_path):
+    from modules import reporter
+
+    findings = [
+        {
+            "vuln_type": "Missing Security Headers",
+            "severity": "HIGH",
+            "title": "Missing Content-Security-Policy",
+            "description": "CSP header is not set.",
+            "url": "https://example.invalid/",
+            "cvss_score": 6.5,
+        },
+        {
+            "vuln_type": "Weak Cookie Flag",
+            "severity": "MEDIUM",
+            "title": "Cookie missing HttpOnly",
+            "description": "Session cookie lacks HttpOnly.",
+            "url": "https://example.invalid/login",
+            "cvss_score": 4.3,
+        },
+    ]
+    sarif = reporter.generate_sarif_report(findings, "https://example.invalid", defensive_grade={"grade": "B", "score": 78})
+    assert sarif["version"] == "2.1.0"
+    run = sarif["runs"][0]
+    assert run["tool"]["driver"]["name"] == "BugHunter AI"
+    assert len(run["tool"]["driver"]["rules"]) == 2
+    assert run["results"][0]["level"] == "error"
+    assert run["results"][1]["level"] == "warning"
+    assert run["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "https://example.invalid/"
+
+    paths = reporter.export_report(findings, "https://example.invalid", str(tmp_path))
+    assert "sarif" in paths and Path(paths["sarif"]).is_file()
+    written = json.loads(Path(paths["sarif"]).read_text(encoding="utf-8"))
+    assert written["version"] == "2.1.0"
+    assert len(written["runs"][0]["results"]) == 2
+
+
+def test_scanner_context_aware_reflection_csp_and_dom_sinks(monkeypatch):
+    # Verify multi-occurrence context priority & CSP-aware severity adjustment
+    html = (
+        f'<input value="{scanner.AUDIT_REFLECTION_MARKER}">'
+        f"<script>var q = '{scanner.AUDIT_REFLECTION_MARKER}'; "
+        "document.getElementById('out').innerHTML = location.search;</script>"
+    )
+    assert scanner.classify_reflection_context(html, scanner.AUDIT_REFLECTION_MARKER) == "script_tag"
+
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.headers = {
+        "Content-Type": "text/html",
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'",
+    }
+    resp.text = html
+    monkeypatch.setattr(scanner.requests, "get", lambda *a, **kw: resp)
+
+    refl = scanner.audit_input_reflection("https://example.invalid/search", {"q": "1"})
+    assert len(refl) == 1
+    assert refl[0]["context"] == "script_tag"
+    assert refl[0]["severity"] == "LOW"  # mitigated by strict CSP
+    assert "CSP restricts inline scripts" in refl[0]["evidence"]
+
+    rules = scanner.audit_security_rules("https://example.invalid/search", headers={}, body=html)
+    dom_findings = [f for f in rules if f["type"] == "Potential DOM Source-to-Sink Pattern"]
+    assert len(dom_findings) == 1
+    assert "location.search" in dom_findings[0]["evidence"]
+    assert "innerHTML" in dom_findings[0]["evidence"]
+
+
+def test_nvd_cve_validation_cwe_extraction_and_kev_priority(monkeypatch):
+    monkeypatch.setattr(nvd_cve, "_NVD_CACHE", {})
+    monkeypatch.setattr(nvd_cve, "_KEV_CACHE", {"ts": 0.0, "map": {}})
+
+    # Bad CVE ID must be rejected locally without hitting NVD API
+    monkeypatch.setattr(nvd_cve.requests, "get", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not fetch")))
+    bad = nvd_cve.lookup_cve("not-a-cve")
+    assert "Invalid CVE ID format" in bad["error"]
+    assert nvd_cve.search_cves("   ") == []
+
+    # Valid search prioritizes CISA KEV + extracts CWE + forwards optional API key header
+    seen_headers = {}
+
+    def fake_search_get(url, params=None, headers=None, **kw):
+        seen_headers.update(headers or {})
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "vulnerabilities": [
+                {
+                    "cve": {
+                        "id": "CVE-2026-1001",
+                        "descriptions": [{"lang": "en", "value": "Higher score non-KEV"}],
+                        "metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 8.8, "baseSeverity": "HIGH", "vectorString": "AV:N/AC:L"}}]},
+                        "weaknesses": [{"description": [{"value": "CWE-79"}]}],
+                    }
+                },
+                {
+                    "cve": {
+                        "id": "CVE-2026-1002",
+                        "descriptions": [{"lang": "en", "value": "Lower score CISA KEV"}],
+                        "metrics": {"cvssMetricV40": [{"cvssData": {"baseScore": 7.5, "baseSeverity": "HIGH", "vectorString": "AV:N/AC:L"}}]},
+                        "weaknesses": [{"description": [{"value": "CWE-89"}]}],
+                    }
+                },
+            ]
+        }
+        return resp
+
+    monkeypatch.setenv("NVD_API_KEY", "test-nvd-key-123")
+    monkeypatch.setattr(nvd_cve, "get_kev_catalog", lambda force_refresh=False: {"CVE-2026-1002": {"due_date": "2026-06-01", "ransomware": "Known"}})
+    monkeypatch.setattr(nvd_cve.requests, "get", fake_search_get)
+
+    results = nvd_cve.search_cves("nginx", results_per_page=5)
+    assert seen_headers.get("apiKey") == "test-nvd-key-123"
+    assert results[0]["id"] == "CVE-2026-1002"
+    assert results[0]["in_cisa_kev"] is True
+    assert results[0]["kev_ransomware"] == "Known"
+    assert results[0]["cwes"] == ["CWE-89"]
+    assert results[1]["cwes"] == ["CWE-79"]
+
+
+def test_free_apis_private_target_guard_url_parsing_and_urlscan_verdict(monkeypatch):
+    monkeypatch.setattr(free_apis, "_INTEL_CACHE", {})
+
+    # Direct calls with internal/private hosts must block without network requests
+    monkeypatch.setattr(free_apis.requests, "get", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("network forbidden")))
+    for priv in ("127.0.0.1", "http://192.168.1.50:8080/api", "intranet.local"):
+        out = free_apis.run_free_intel_apis(priv, {"virustotal_key": "vt_k", "abuseipdb_key": "ab_k"})
+        assert out["findings"] == []
+        assert out["urlscan"]["enabled"] is False
+
+    # URL normalization + urlscan malicious verdict finding + TTL cache reuse
+    assert free_apis._extract_clean_host("HTTPS://Sub.Example.ORG:8443/login") == "sub.example.org"
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {
+        "results": [
+            {
+                "task": {"time": "2026-12-06"},
+                "page": {"server": "nginx", "ip": "198.51.100.20"},
+                "verdicts": {"overall": {"malicious": True, "score": 90}},
+            }
+        ]
+    }
+    calls = []
+    monkeypatch.setattr(free_apis.requests, "get", lambda *a, **kw: calls.append(a[0]) or resp)
+    res = free_apis.run_free_intel_apis("https://sub.example.org:8443/login", {}, use_cache=True)
+    res_cached = free_apis.run_free_intel_apis("sub.example.org", {}, use_cache=True)
+    assert len(calls) == 1
+    assert res_cached == res
+    assert res["urlscan"]["malicious"] is True
+    assert len(res["findings"]) == 1
+    assert "urlscan.io" in res["findings"][0]["title"]
+
+
+def test_github_search_private_guard_dedupe_and_error_redaction(monkeypatch):
+    monkeypatch.setitem(github_search.config, "github_token", "ghp_ValidTestToken1234567890")
+
+    # Internal/private hosts must be blocked even when token is configured
+    monkeypatch.setattr(github_search.requests, "get", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("network call forbidden")))
+    for priv in ("127.0.0.1", "http://192.168.1.25:8080", "corp.internal"):
+        assert github_search.search_secrets_patterns(priv) == []
+
+    # URL normalization + deduplication across multiple queries
+    seen_q = []
+
+    def fake_gh_get(url, headers=None, params=None, timeout=10):
+        q = (params or {}).get("q", "")
+        seen_q.append(q)
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "items": [
+                {
+                    "path": ".env.prod",
+                    "html_url": "https://github.com/org/repo/blob/main/.env.prod",
+                    "repository": {"full_name": "org/repo", "html_url": "https://github.com/org/repo"},
+                }
+            ]
+        }
+        return resp
+
+    monkeypatch.setattr(github_search.requests, "get", fake_gh_get)
+    hits = github_search.search_secrets_patterns("HTTPS://Api.Example.COM:8443/v1", max_queries=3)
+    assert len(seen_q) == 3
+    assert all('"api.example.com"' in q for q in seen_q)
+    assert len(hits) == 1
+    assert hits[0]["matched_patterns"] == ["password", "api_key", "secret"]
+
+    # Error scrubbing must redact tokens, userinfo, and public IPs (preserving LAN IPs)
+    def fake_boom(*a, **kw):
+        raise RuntimeError("Proxy http://alice:pw@203.0.113.99:8080 failed with ghp_SecretLeak12345678 from 10.0.0.5")
+
+    monkeypatch.setattr(github_search.requests, "get", fake_boom)
+    err = github_search.search_secrets_patterns("example.com", max_queries=2)
+    assert len(err) == 1 and "error" in err[0]
+    msg = err[0]["error"]
+    assert "pw@" not in msg
+    assert "ghp_SecretLeak" not in msg
+    assert "203.0.113.99" not in msg
+    assert "[REDACTED-IP]" in msg
+    assert "[REDACTED-TOKEN]" in msg
+    assert "10.0.0.5" in msg
+
+
+def test_pipeline_skips_unversioned_cve_banner_and_matches_versioned(tmp_path, monkeypatch):
+    from modules.intel import github_search
+    from modules.pipeline import _extract_tech_version
+
+    assert _extract_tech_version("Apache") is None
+    assert _extract_tech_version("Nginx") is None
+    assert _extract_tech_version("Apache/2.4.49") == "2.4.49"
+    assert _extract_tech_version("nginx 1.26.0") == "1.26.0"
+
+    db_file = tmp_path / "cve_guard.db"
+    monkeypatch.setattr(database, "DB_PATH", str(db_file))
+    database.init_db()
+
+    def _run_with_tech(tech_list, cve_fn):
+        monkeypatch.setattr(recon, "enumerate_subdomains_crtsh", lambda d: [])
+        monkeypatch.setattr(recon, "enumerate_subdomains_dns", lambda d, callback=None: [])
+        monkeypatch.setattr(recon, "get_dns_records", lambda d: {})
+        monkeypatch.setattr(recon, "wayback_interesting_urls", lambda d: {"params": [], "php_asp": []})
+        monkeypatch.setattr(recon, "whois_lookup", lambda d: {})
+        monkeypatch.setattr(recon, "get_robots_txt", lambda u: {"disallowed": []})
+        monkeypatch.setattr(
+            recon,
+            "fingerprint_headers",
+            lambda u: {
+                "status_code": 200,
+                "final_url": u,
+                "headers": {"Server": tech_list[0]},
+                "tech_stack": tech_list,
+                "security_headers": {"grade": "A", "score": 100, "present": [], "missing": [], "summary": ""},
+                "cors": {"vulnerable": False},
+                "server": tech_list[0],
+                "cookies": [],
+            },
+        )
+        from modules.recon import posture_audit
+        monkeypatch.setattr(
+            posture_audit,
+            "run_posture_audit",
+            lambda u: {"tls": {}, "http_posture": {}, "email_posture": {}, "well_known": {}, "scorecard": {"score": 95, "grade": "A"}, "findings": []},
+        )
+        monkeypatch.setattr(nvd_cve, "get_kev_catalog", lambda force_refresh=False: {})
+        monkeypatch.setattr(nvd_cve, "search_cves", cve_fn)
+        monkeypatch.setattr(github_search, "search_secrets_patterns", lambda d: [])
+        monkeypatch.setattr(ai_engine, "check_ollama_status", lambda: {"running": False, "models": []})
+
+        out_dir = tmp_path / f"out_{len(tech_list)}_{tech_list[0].replace('/', '_')}"
+        pipe = HuntPipeline(
+            target="https://example.com",
+            output_dir=str(out_dir),
+            skip_ai=True,
+            posture_only=False,
+        )
+        # Re-run _phase_intel even in posture_only by forcing start through intel check
+        pipe._phase_setup()
+        pipe._phase_recon()
+        pipe._phase_intel()
+        pipe._phase_report()
+        return pipe, Path(pipe.out_dir)
+
+    # Unversioned banner MUST NOT trigger NVD search or CVE-1999 false positives
+    pipe_unver, out_unver = _run_with_tech(
+        ["Apache"],
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("NVD query forbidden for unversioned Apache")),
+    )
+    assert [f for f in pipe_unver.findings if f.get("vuln_type") == "Known CVE"] == []
+    intel_unver = json.loads((out_unver / "intel.json").read_text(encoding="utf-8"))
+    assert intel_unver.get("skipped_unversioned_tech") == ["Apache"]
+
+    # Versioned banner MUST query NVD and include banner version proof
+    pipe_ver, _ = _run_with_tech(
+        ["Apache/2.4.49"],
+        lambda tech, results_per_page=5: [{
+            "id": "CVE-2021-41773",
+            "cvss_score": 9.8,
+            "in_cisa_kev": True,
+            "description": "Path traversal in Apache HTTP Server 2.4.49.",
+        }],
+    )
+    cve_findings = [f for f in pipe_ver.findings if f.get("vuln_type") == "Known CVE"]
+    assert len(cve_findings) == 1
+    assert "CVE-2021-41773" in cve_findings[0]["title"]
+    assert "Apache/2.4.49" in cve_findings[0]["verification_status"]
+    assert "Apache/2.4.49" in cve_findings[0]["evidence_snippet"]
+
+
+def test_scanner_baseline_diff_loopback_server_eliminates_baseline_false_positives():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    from urllib.parse import parse_qs as _parse_qs, urlparse as _urlparse
+
+    class _LoopbackHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = _urlparse(self.path)
+            qs = _parse_qs(parsed.query)
+            if parsed.path == "/noisy":
+                body = b"<html><body>Fatal error: static notice in footer</body></html>"
+            elif parsed.path == "/index.php":
+                deptid = (qs.get("deptid") or [""])[0]
+                if deptid in ("'", '"', "[]"):
+                    body = b"<b>Warning</b>: mysql_fetch_array() expects parameter 1 to be resource in /var/www/index.php on line 42"
+                else:
+                    body = f"<html><body>Department {deptid} OK</body></html>".encode("utf-8")
+            else:
+                body = b"OK"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _LoopbackHandler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        noisy_findings = scanner.audit_error_disclosure(f"http://127.0.0.1:{port}/noisy", {"id": "10"})
+        assert noisy_findings == []
+
+        real_findings = scanner.audit_error_disclosure(
+            f"http://127.0.0.1:{port}/index.php",
+            {"route": "department/department/patents", "deptid": "48"},
+        )
+        assert len(real_findings) == 1
+        f = real_findings[0]
+        assert f["parameter"] == "deptid"
+        assert f["verification_status"] == "Confirmed (Baseline Diff)"
+        assert "mysql_fetch" in f["evidence_snippet"]
+        assert "HTTP 200 (baseline clean) -> HTTP 200" in f["evidence_snippet"]
+        assert "route=department" in f["url"]
+        assert "deptid=%27" in f["url"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_reporter_renders_verification_badge_and_snippet_in_html_and_md():
+    findings = [
+        {
+            "vuln_type": "Verbose Error / Stack Trace Disclosure",
+            "severity": "MEDIUM",
+            "title": "Verbose Error / Stack Trace Disclosure (/index.php)",
+            "description": "Error newly triggered by boundary input.",
+            "url": "https://example.invalid/index.php?deptid=%27",
+            "parameter": "deptid",
+            "payload": "'",
+            "verification_status": "Confirmed (Baseline Diff)",
+            "evidence_snippet": "HTTP 200 (baseline clean) -> HTTP 200 | Snippet: <script>alert(1)</script> mysql_fetch_array()",
+            "cvss_score": 5.3,
+        },
+        {
+            "vuln_type": "Verbose Error / Stack Trace Disclosure",
+            "severity": "LOW",
+            "title": "Unconfirmed Boundary Probe",
+            "description": "Baseline unreachable.",
+            "url": "https://example.invalid/item?id=%27",
+            "parameter": "id",
+            "payload": "'",
+            "verification_status": "Unconfirmed (No Baseline Response)",
+            "evidence_snippet": "HTTP 500 matched 'sql syntax'",
+            "cvss_score": 3.1,
+        },
+    ]
+
+    html_doc = reporter.generate_html(findings, "https://example.invalid")
+    assert "script-src 'none'" in html_doc
+    assert "verify-confirmed" in html_doc
+    assert "verify-unconfirmed" in html_doc
+    assert "Confirmed (Baseline Diff)" in html_doc
+    assert "Captured Proof / Response Snippet" in html_doc
+    assert "<script>alert(1)</script>" not in html_doc
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_doc
+
+    md_doc = reporter.generate_markdown(findings, "https://example.invalid")
+    assert "| **Verification** | Confirmed (Baseline Diff) |" in md_doc
+    assert "**Captured Proof / Response Snippet:**" in md_doc
+
+
+def test_scanner_privacy_idempotency_and_free_apis_metadata_error_redaction(monkeypatch):
+    raw = (
+        "10:12:45 Proxy-Authorization: Basic dXNlcjpwYXNz "
+        "password=\"qSec!\" client_secret='cSec' "
+        "github_pat_1234567890ab [2001:db8::1] ::ffff:198.51.100.77 "
+        "127.0.0.1 C:/Users/abdelrahman/rep.html C:/Users/Public/ok.txt "
+        "Basic docs stay intact"
+    )
+    once = scanner._scrub_public_ips(raw)
+    assert scanner._scrub_public_ips(once) == once
+    assert "10:12:45" in once
+    assert "dXNlcjpwYXNz" not in once
+    assert "qSec!" not in once
+    assert "cSec" not in once
+    assert "github_pat_1234567890ab" not in once
+    assert "2001:db8::1" not in once
+    assert "198.51.100.77" not in once
+    assert "127.0.0.1" in once
+    assert "C:/Users/[REDACTED-USER]/rep.html" in once
+    assert "C:/Users/Public/ok.txt" in once
+    assert "Basic docs stay intact" in once
+
+    # Cloud metadata hostnames & DNS-rebinding blocked before external API calls
+    for meta_host in ("metadata.goog", "instance-data", "metadata.google.internal."):
+        res_meta = free_apis.query_urlscan(meta_host)
+        assert res_meta["enabled"] is False
+        assert "blocked" in res_meta["reason"].lower()
+
+    monkeypatch.setattr(free_apis.socket, "gethostbyname", lambda host: "169.254.169.254")
+    vt_rebind = free_apis.query_virustotal_domain("rebind.example.test", "vt_secret_999")
+    assert vt_rebind["enabled"] is False
+
+    # Exception error text must scrub leaked keys, IPs, and user paths
+    monkeypatch.setattr(free_apis.socket, "gethostbyname", lambda host: "198.51.100.10")
+    monkeypatch.setattr(
+        free_apis.requests,
+        "get",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            RuntimeError(r"request vt_secret_999 failed via 203.0.113.5 C:\Users\nuns\k.txt")
+        ),
+    )
+    vt_err = free_apis.query_virustotal_domain("example.com", "vt_secret_999")
+    assert vt_err["enabled"] is True
+    assert "vt_secret_999" not in vt_err["error"]
+    assert "203.0.113.5" not in vt_err["error"]
+    assert "nuns" not in vt_err["error"]
+    assert "[REDACTED-IP]" in vt_err["error"]
+    assert "[REDACTED-USER]" in vt_err["error"]
+
+
+
+

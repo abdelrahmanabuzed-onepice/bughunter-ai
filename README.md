@@ -1,5 +1,5 @@
 # BugHunter AI 🛡️🤖
-### Defensive Security Posture Auditor, CVE Intelligence & Remediation Workstation
+## Defensive Security Posture Auditor, CVE Intelligence & Remediation Workstation
 
 [![Python Version](https://img.shields.io/badge/Python-3.9%2B-blue.svg?style=flat&logo=python)](https://www.python.org/)
 [![GUI](https://img.shields.io/badge/GUI-CustomTkinter-blueviolet.svg)](https://github.com/TomSchimansky/CustomTkinter)
@@ -113,7 +113,7 @@ bughunter-ai/
 Clone the repository and install required Python packages:
 
 ```bash
-git clone https://github.com/your-username/bughunter-ai.git
+git clone https://github.com/abdelrahmanabuzed-onepice/bughunter-ai.git
 cd bughunter-ai
 
 # Create virtual environment (recommended)
@@ -147,6 +147,17 @@ All unit tests are offline/zero-network:
 pytest -v
 ```
 
+### 5. Isolated XSS Hunter Bot & Local Lab (`127.0.0.1`)
+Run the deliberately vulnerable loopback test harness in `tests/xss_lab.py` against `main.py --xss`:
+
+```bash
+python tests/xss_lab.py 8901
+python main.py --xss http://127.0.0.1:8901 --xss-no-confirm
+```
+
+- By default, headless browser execution confirmation (`browser_confirm_redirect(..., allow_interaction=True)`) checks passive load first and only simulates up to 3 `Tab` keystrokes to test focus-triggered payloads (`interaction_used=True`); unassisted auto-fire remains distinct (`CRITICAL` vs `HIGH`).
+- Pass `--xss-no-confirm` to skip headless Chromium verification and `--xss-proof-url <url>` to customize the benign redirect proof host.
+
 ---
 
 ## ⚙️ Configuration
@@ -167,6 +178,15 @@ Settings can be customized via `config.py`, persisted in `config.json` (gitignor
 > BugHunter AI is developed solely for authorized defensive security assessments, posture auditing, and educational research conducted under explicit authorization. Assessing targets without prior written consent is illegal. The authors accept no liability for misuse or damages.
 
 ---
+
+## 👤 Author
+**Abdelrahman Abouzed**
+- GitHub Profile: [Abdelrahman Abouzed (`@abdelrahmanabuzed-onepice`)](https://github.com/abdelrahmanabuzed-onepice)
+- Engineering Portfolio: [BugHunter AI Portfolio Overview](https://abdelrahmanabuzed-onepice.github.io/#bughunter-ai)
+- Related Tools: [Blue Team Defense Toolkit](https://github.com/abdelrahmanabuzed-onepice/blue-team-defense-toolkit) • [Recon OSINT Arsenal](https://github.com/abdelrahmanabuzed-onepice/recon-osint-arsenal)
+- LinkedIn: [Abdelrahman Abouzed on LinkedIn](https://www.linkedin.com/in/abdelrahman-abouzed/)
+
+**بالعربية:** منصة **BugHunter AI** لفحص أمان المواقع، التدقيق الدفاعي للشهادات والترويسات (A+–F)، كشف ثغرات XSS متعددة السياقات، وربط الثغرات مع **NVD CVE** و**CISA KEV** مع تقارير HTML وSARIF جاهزة.
 
 ## 📄 License
 
