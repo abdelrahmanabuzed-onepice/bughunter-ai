@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
+import socket
 import sys
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import requests
 
@@ -33,9 +35,54 @@ _INTERNAL_SUFFIXES = (
     ".localhost",
     ".lan",
     ".home",
+    ".home.arpa",
+    ".localdomain",
+    ".onion",
+    ".arpa",
+    ".invalid",
     ".corp",
     ".intranet",
 )
+_CLOUD_IMDS_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data", "metadata"})
+_CLOUD_IMDS_IPS = frozenset({"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254"})
+
+
+def _scrub_recon_text(text: str) -> str:
+    try:
+        from modules.scanner.scanner import _scrub_public_ips
+        return _scrub_public_ips(str(text or ""))
+    except Exception:
+        return str(text or "")
+
+
+def _is_disallowed_ip_obj(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        ip_obj = mapped
+    return bool(
+        str(ip_obj) in _CLOUD_IMDS_IPS
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    )
+
+
+def _resolves_to_private(host: str) -> bool:
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        try:
+            if _is_disallowed_ip_obj(ipaddress.ip_address(raw_ip)):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def get_headers() -> dict[str, str]:
@@ -47,25 +94,24 @@ def get_headers() -> dict[str, str]:
 
 
 def is_private_or_internal_target(hostname: str) -> bool:
-    """Return True if hostname refers to localhost, internal domain suffixes, or private/reserved IP space."""
-    raw = (hostname or "").strip().lower()
-    if not raw:
+    """Return True if hostname/URL has control chars, non-HTTP scheme, internal suffixes, or private/IMDS IP."""
+    raw_in = (hostname or "").strip()
+    low_in = raw_in.lower()
+    if not raw_in or any(ch in raw_in for ch in ("\r", "\n", "\x00")) or "%0d" in low_in or "%0a" in low_in or "%00" in low_in:
         return True
 
-    # Handle full URL if accidentally passed
+    raw = low_in
     if "://" in raw:
         parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https"):
+            return True
         raw = (parsed.hostname or "").strip().lower()
         if not raw:
             return True
 
-    # Strip IPv6 brackets and optional port
     if raw.startswith("["):
         end_bracket = raw.find("]")
-        if end_bracket != -1:
-            host = raw[1:end_bracket]
-        else:
-            host = raw.strip("[]")
+        host = raw[1:end_bracket] if end_bracket != -1 else raw.strip("[]")
     elif raw.count(":") == 1:
         host, maybe_port = raw.split(":", 1)
         if not maybe_port.isdigit():
@@ -73,22 +119,14 @@ def is_private_or_internal_target(hostname: str) -> bool:
     else:
         host = raw
 
-    host = host.rstrip(".")
-    if not host or host == "localhost" or host.endswith(_INTERNAL_SUFFIXES):
+    host = host.split("%", 1)[0].rstrip(".")
+    if not host or host == "localhost" or host in _CLOUD_IMDS_HOSTS or host.endswith(_INTERNAL_SUFFIXES):
         return True
 
     try:
-        ip_obj = ipaddress.ip_address(host)
-        return bool(
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_reserved
-            or ip_obj.is_multicast
-            or ip_obj.is_unspecified
-        )
+        return _is_disallowed_ip_obj(ipaddress.ip_address(host))
     except ValueError:
-        return False
+        return _resolves_to_private(host)
 
 
 # ── Subdomain Enumeration ──────────────────────────────────────────────────────
@@ -128,12 +166,16 @@ def enumerate_subdomains_dns(domain: str, callback=None) -> list[dict]:
 
 def enumerate_subdomains_crtsh(domain: str) -> list[dict]:
     """Find subdomains via crt.sh certificate transparency logs — FREE."""
+    clean_domain = (domain or "").strip().lower().rstrip(".")
+    if not clean_domain or is_private_or_internal_target(clean_domain) or not re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", clean_domain):
+        return []
     try:
         resp = requests.get(
-            f"https://crt.sh/?q=%.{domain}&output=json",
+            f"https://crt.sh/?q=%.{clean_domain}&output=json",
             headers=get_headers(),
             timeout=max(int(config.get("timeout", 10)), 15),
             verify=config.get("verify_ssl", True),
+            allow_redirects=False,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -142,8 +184,8 @@ def enumerate_subdomains_crtsh(domain: str) -> list[dict]:
             for entry in data:
                 names = entry.get("name_value", "").split("\n")
                 for name in names:
-                    name = name.strip().lstrip("*.")
-                    if name and name not in seen and domain in name:
+                    name = name.strip().lower().lstrip("*.")
+                    if name and name not in seen and (name == clean_domain or name.endswith(f".{clean_domain}")):
                         seen.add(name)
                         results.append({
                             "subdomain": name,
@@ -153,7 +195,7 @@ def enumerate_subdomains_crtsh(domain: str) -> list[dict]:
                         })
             return results
     except Exception as e:
-        return [{"error": str(e)}]
+        return [{"error": _scrub_recon_text(str(e))}]
     return []
 
 
@@ -161,25 +203,30 @@ def enumerate_subdomains_crtsh(domain: str) -> list[dict]:
 
 def wayback_urls(domain: str, limit: int = 100) -> list[str]:
     """Fetch historical URLs from the Wayback Machine CDX API — FREE."""
+    clean_domain = (domain or "").strip().lower().rstrip(".")
+    if not clean_domain or is_private_or_internal_target(clean_domain) or not re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", clean_domain):
+        return []
+    safe_limit = max(1, min(int(limit) if not isinstance(limit, bool) else 100, 1000))
     try:
         resp = requests.get(
-            "http://web.archive.org/cdx/search/cdx",
+            "https://web.archive.org/cdx/search/cdx",
             params={
-                "url": f"*.{domain}/*",
+                "url": f"*.{clean_domain}/*",
                 "output": "json",
                 "fl": "original",
                 "collapse": "urlkey",
-                "limit": limit,
+                "limit": safe_limit,
             },
             headers=get_headers(),
             timeout=max(int(config.get("timeout", 10)), 20),
             verify=config.get("verify_ssl", True),
+            allow_redirects=False,
         )
         if resp.status_code == 200:
             data = resp.json()
-            return [row[0] for row in data[1:] if row]  # Skip header row
+            return [row[0] for row in data[1:] if row]
     except Exception as e:
-        return [f"Error: {e}"]
+        return [f"Error: {_scrub_recon_text(str(e))}"]
     return []
 
 
@@ -228,35 +275,74 @@ def get_dns_records(domain: str) -> dict:
 
 # ── HTTP Header Fingerprinting ─────────────────────────────────────────────────
 
+def _normalize_public_http_url(raw_url: str) -> str:
+    """Validate and normalize an external HTTP(S) target URL, rejecting non-HTTP schemes, control chars, and internal SSRF targets."""
+    s = (raw_url or "").strip()
+    low = s.lower()
+    if not s or any(ch in s for ch in ("\r", "\n", "\x00")) or "%0d" in low or "%0a" in low or "%00" in low:
+        return ""
+    candidate = s if "://" in s else f"https://{s}"
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    if is_private_or_internal_target(candidate):
+        return ""
+    return candidate
+
+
+def _safe_recon_get(raw_url: str, headers: dict[str, str], max_redirects: int = 5):
+    """Fetch an external HTTP(S) URL with per-hop SSRF validation on redirects."""
+    current = _normalize_public_http_url(raw_url)
+    if not current:
+        raise ValueError("Blocked non-HTTP(S) or private/internal/IMDS recon target.")
+    timeout = config.get("timeout", 10)
+    verify = config.get("verify_ssl", True)
+    for _ in range(max_redirects + 1):
+        resp = requests.get(
+            current,
+            headers=headers,
+            timeout=timeout,
+            verify=verify,
+            allow_redirects=False,
+        )
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = str(resp.headers.get("Location") or "").strip()
+            if not location:
+                return resp
+            next_url = urljoin(current, location)
+            safe_next = _normalize_public_http_url(next_url)
+            if not safe_next:
+                raise ValueError("Blocked HTTP redirect to private/internal/IMDS or non-HTTP target.")
+            current = safe_next
+            continue
+        return resp
+    raise ValueError("Too many HTTP redirects during recon fetch.")
+
+
 def fingerprint_headers(url: str) -> dict:
     """Analyze HTTP headers for server, tech stack, and security misconfigs."""
-    if not url.startswith("http"):
-        url = f"https://{url}"
     req_headers = get_headers()
     try:
-        resp = requests.get(
-            url,
-            headers=req_headers,
-            timeout=config.get("timeout", 10),
-            verify=config.get("verify_ssl", True),
-            allow_redirects=True,
-        )
+        resp = _safe_recon_get(url, req_headers)
         h = dict(resp.headers)
         sec_headers = grade_security_headers(h)
         cors_info = analyze_cors_headers(h, request_origin=req_headers.get("Origin", ""))
         findings = {
             "status_code": resp.status_code,
-            "final_url": resp.url,
+            "final_url": _scrub_recon_text(str(resp.url)),
             "headers": h,
             "tech_stack": _detect_tech(h, resp.text[:2000]),
             "security_headers": sec_headers,
             "cors": cors_info,
-            "server": h.get("Server", h.get("server", "Hidden")),
+            "server": _scrub_recon_text(str(h.get("Server", h.get("server", "Hidden")))),
             "cookies": _analyze_cookies(resp.cookies),
         }
         return findings
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _scrub_recon_text(str(e))}
 
 
 def _detect_tech(headers: dict, body: str) -> list[str]:
@@ -415,22 +501,18 @@ def whois_lookup(domain: str) -> dict:
             "country": str(w.country),
         }
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _scrub_recon_text(str(e))}
 
 
 # ── robots.txt & sitemap ───────────────────────────────────────────────────────
 
 def get_robots_txt(base_url: str) -> dict:
     """Fetch and parse robots.txt for disallowed paths."""
-    if not base_url.startswith("http"):
-        base_url = f"https://{base_url}"
+    safe_base = _normalize_public_http_url(base_url)
+    if not safe_base:
+        return {"error": "Blocked non-HTTP(S) or private/internal/IMDS robots.txt target."}
     try:
-        resp = requests.get(
-            f"{base_url.rstrip('/')}/robots.txt",
-            headers=get_headers(),
-            timeout=config.get("timeout", 10),
-            verify=config.get("verify_ssl", True),
-        )
+        resp = _safe_recon_get(f"{safe_base.rstrip('/')}/robots.txt", get_headers())
         if resp.status_code == 200:
             lines = resp.text.splitlines()
             disallowed = [l.split(":", 1)[1].strip() for l in lines
@@ -439,5 +521,5 @@ def get_robots_txt(base_url: str) -> dict:
                         if l.lower().startswith("sitemap:")]
             return {"raw": resp.text, "disallowed": disallowed, "sitemaps": sitemaps}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _scrub_recon_text(str(e))}
     return {"raw": "", "disallowed": [], "sitemaps": []}

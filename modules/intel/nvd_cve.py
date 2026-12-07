@@ -28,6 +28,18 @@ _KEV_CACHE: dict[str, object] = {"ts": 0.0, "map": {}}
 _KEV_CACHE_TTL = 43200.0  # 12 hours
 
 
+def _scrub_nvd_error(text: str) -> str:
+    try:
+        from modules.scanner.scanner import _scrub_public_ips
+        cleaned = _scrub_public_ips(str(text or ""))
+    except Exception:
+        cleaned = str(text or "")
+    api_key = (config.get("nvd_api_key") or os.environ.get("NVD_API_KEY") or "").strip()
+    if api_key:
+        cleaned = cleaned.replace(api_key, "[REDACTED-TOKEN]")
+    return cleaned
+
+
 def _nvd_headers() -> dict[str, str]:
     headers = {"User-Agent": config["user_agent"]}
     api_key = (config.get("nvd_api_key") or os.environ.get("NVD_API_KEY") or "").strip()
@@ -57,6 +69,8 @@ def get_kev_catalog(force_refresh: bool = False) -> dict[str, dict]:
             CISA_KEV_URL,
             headers={"User-Agent": config["user_agent"]},
             timeout=10,
+            verify=config.get("verify_ssl", True),
+            allow_redirects=False,
         )
         if resp.status_code == 200:
             vulns = resp.json().get("vulnerabilities", [])
@@ -98,6 +112,8 @@ def lookup_cve(cve_id: str) -> dict:
             params={"cveId": cid},
             headers=_nvd_headers(),
             timeout=config["timeout"],
+            verify=config.get("verify_ssl", True),
+            allow_redirects=False,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -110,7 +126,7 @@ def lookup_cve(cve_id: str) -> dict:
                 return parsed
         return {"error": f"CVE not found or API error (HTTP {resp.status_code})"}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _scrub_nvd_error(str(e))}
 
 
 def search_cves(keyword: str, results_per_page: int = 10) -> list[dict]:
@@ -118,7 +134,7 @@ def search_cves(keyword: str, results_per_page: int = 10) -> list[dict]:
     clean_kw = (keyword or "").strip()
     if not clean_kw:
         return []
-    safe_limit = max(1, min(int(results_per_page), 50))
+    safe_limit = max(1, min(10 if isinstance(results_per_page, bool) else int(results_per_page), 50))
     cache_key = f"kw:{clean_kw.lower()}:{safe_limit}"
     with _CACHE_LOCK:
         cached = _NVD_CACHE.get(cache_key)
@@ -131,6 +147,8 @@ def search_cves(keyword: str, results_per_page: int = 10) -> list[dict]:
             params={"keywordSearch": clean_kw, "resultsPerPage": safe_limit},
             headers=_nvd_headers(),
             timeout=15,
+            verify=config.get("verify_ssl", True),
+            allow_redirects=False,
         )
         if resp.status_code == 200:
             vulns = resp.json().get("vulnerabilities", [])
@@ -141,14 +159,14 @@ def search_cves(keyword: str, results_per_page: int = 10) -> list[dict]:
             return parsed
         return [{"error": f"HTTP {resp.status_code}"}]
     except Exception as e:
-        return [{"error": str(e)}]
+        return [{"error": _scrub_nvd_error(str(e))}]
 
 
 def get_recent_cves(days: int = 7, results: int = 15) -> list[dict]:
     """Get recently published/modified CVEs ordered by KEV & CVSS severity."""
     from datetime import datetime, timedelta, timezone
-    safe_days = max(1, min(int(days), 120))
-    safe_results = max(1, min(int(results), 50))
+    safe_days = max(1, min(7 if isinstance(days, bool) else int(days), 120))
+    safe_results = max(1, min(15 if isinstance(results, bool) else int(results), 50))
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=safe_days)
     fmt = "%Y-%m-%dT%H:%M:%S.000"
@@ -162,13 +180,15 @@ def get_recent_cves(days: int = 7, results: int = 15) -> list[dict]:
             },
             headers=_nvd_headers(),
             timeout=15,
+            verify=config.get("verify_ssl", True),
+            allow_redirects=False,
         )
         if resp.status_code == 200:
             vulns = resp.json().get("vulnerabilities", [])
             kev_map = get_kev_catalog()
             return prioritize_cves([_parse_cve(v["cve"], kev_map=kev_map) for v in vulns])
     except Exception as e:
-        return [{"error": str(e)}]
+        return [{"error": _scrub_nvd_error(str(e))}]
     return []
 
 

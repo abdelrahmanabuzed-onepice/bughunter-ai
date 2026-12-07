@@ -81,6 +81,29 @@ def esc(text) -> str:
     return html.escape(str(text or ""), quote=True)
 
 
+def _scrub_report_text(text: object) -> str:
+    """Redact public IPs, tokens, and local user paths inside exported security reports."""
+    raw = str(text if text is not None else "")
+    if not raw:
+        return ""
+    try:
+        from modules.scanner.scanner import _scrub_public_ips
+        return _scrub_public_ips(raw)
+    except Exception:
+        return raw
+
+
+def _md_cell(text: object) -> str:
+    """Sanitize and escape text for safe inline/table Markdown cells (blocks CRLF/table/backtick injection)."""
+    cleaned = _scrub_report_text(text)
+    return cleaned.replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("`", "'").strip()
+
+
+def _md_fence(text: object) -> str:
+    """Scrub secrets/IPs and escape triple-backtick code fences inside Markdown evidence blocks."""
+    return _scrub_report_text(text).replace("```", "'''")
+
+
 # ── Deterministic Grade & Remediation Plan ─────────────────────────────────────
 
 def _fallback_score_to_grade(score: int) -> str:
@@ -299,8 +322,9 @@ def _build_executive_summary(
         if sev in counts:
             counts[sev] += 1
 
+    safe_exec_target = _scrub_report_text(target).replace("\r", " ").replace("\n", " ").strip()
     parts = [
-        f"This defensive security assessment of {target} resulted in an overall grade of "
+        f"This defensive security assessment of {safe_exec_target} resulted in an overall grade of "
         f"{grade_info['grade']} ({grade_info['score']}/100 — {grade_info['rating_label']})."
     ]
 
@@ -362,8 +386,9 @@ def generate_markdown(
     grade_info = resolve_defensive_grade(
         clean_findings, security_headers=security_headers, posture_report=posture_report
     )
+    safe_target = _md_cell(target)
     exec_summary = _build_executive_summary(
-        clean_findings, target, grade_info, security_headers=security_headers, posture_report=posture_report
+        clean_findings, safe_target, grade_info, security_headers=security_headers, posture_report=posture_report
     )
     remediation_plan = build_remediation_plan(clean_findings, posture_report=posture_report)
 
@@ -374,16 +399,16 @@ def generate_markdown(
         counts[s] = counts.get(s, 0) + 1
 
     lines = [
-        f"# Defensive Security Assessment Report — {target}",
+        f"# Defensive Security Assessment Report — {safe_target}",
         f"**Date:** {now}  ",
-        f"**Target:** `{target}`  ",
-        f"**Defensive Security Grade:** {grade_info['grade']} ({grade_info['score']}/100) — {grade_info['rating_label']}  ",
+        f"**Target:** `{safe_target}`  ",
+        f"**Defensive Security Grade:** {grade_info['grade']} ({grade_info['score']}/100) — {_md_cell(grade_info['rating_label'])}  ",
         f"**Total Findings (deduplicated):** {len(clean_findings)}  ",
         "",
         "---",
         "## Executive Summary",
         "",
-        exec_summary,
+        _scrub_report_text(exec_summary),
         "",
         "| Severity | Count |",
         "|----------|-------|",
@@ -409,7 +434,7 @@ def generate_markdown(
         ]
 
     if session_notes:
-        lines += ["", f"**Assessment Notes:** {session_notes}"]
+        lines += ["", f"**Assessment Notes:** {_md_cell(session_notes)}"]
 
     lines += ["", "---", "## Prioritized Remediation Plan", ""]
     if remediation_plan:
@@ -420,7 +445,7 @@ def generate_markdown(
             lines.append(f"### {priority}")
             for item in group:
                 lines.append(
-                    f"- **[{item['severity']}] {item['title']}** (`{item['owasp_cwe']}`): {item['action']}"
+                    f"- **[{_md_cell(item['severity'])}] {_md_cell(item['title'])}** (`{_md_cell(item['owasp_cwe'])}`): {_md_cell(item['action'])}"
                 )
             lines.append("")
     else:
@@ -442,32 +467,32 @@ def generate_markdown(
         snippet = f.get("evidence_snippet") or ""
 
         lines += [
-            f"### {i}. {title}",
+            f"### {i}. {_md_cell(title)}",
             "",
             "| Field | Value |",
             "|-------|-------|",
-            f"| **Severity** | {sev} |",
-            f"| **Verification** | {ver_status} |",
-            f"| **Type** | {vtype} |",
-            f"| **OWASP / CWE** | {owasp_cwe} |",
-            f"| **CVSS Score** | {f.get('cvss_score', f.get('cvss', 'N/A'))} |",
-            f"| **URL** | `{f.get('url', '')}` |",
-            f"| **Parameter** | `{f.get('parameter', '') or 'N/A'}` |",
+            f"| **Severity** | {_md_cell(sev)} |",
+            f"| **Verification** | {_md_cell(ver_status)} |",
+            f"| **Type** | {_md_cell(vtype)} |",
+            f"| **OWASP / CWE** | {_md_cell(owasp_cwe)} |",
+            f"| **CVSS Score** | {_md_cell(f.get('cvss_score', f.get('cvss', 'N/A')))} |",
+            f"| **URL** | `{_md_cell(f.get('url', ''))}` |",
+            f"| **Parameter** | `{_md_cell(f.get('parameter', '') or 'N/A')}` |",
             "",
             "**Description:**  ",
-            f"{f.get('description', 'Defensive security issue identified during automated auditing.')}",
+            f"{_scrub_report_text(f.get('description', 'Defensive security issue identified during automated auditing.'))}",
             "",
             "**Verification Vector / Evidence:**  ",
-            f"```\n{vector}\n```",
+            f"```\n{_md_fence(vector)}\n```",
             "",
             "**Audit Observation:**  ",
-            f"{observation}",
+            f"{_scrub_report_text(observation)}",
             "",
         ]
         if snippet:
             lines += [
                 "**Captured Proof / Response Snippet:**  ",
-                f"```\n{snippet}\n```",
+                f"```\n{_md_fence(snippet)}\n```",
                 "",
             ]
         lines += [
@@ -485,23 +510,30 @@ def generate_markdown(
 # ── HackerOne Format ───────────────────────────────────────────────────────────
 
 def _split_target_url(raw_url: str) -> tuple[str, str]:
-    """Parse a URL or host/path string into (netloc, path_and_query)."""
+    """Parse a URL or host/path string into (netloc, path_and_query), safely handling [REDACTED-IP] tokens."""
     s = str(raw_url or "").strip()
     if not s:
         return "", "/"
-    if s.startswith("//"):
-        parsed = urlsplit(f"https:{s}")
-    elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", s):
-        parsed = urlsplit(s)
-    elif s.startswith(("/", "?", "#")):
-        parsed = urlsplit(s)
+    placeholder = "redacted-ip.invalid"
+    had_redacted = "[REDACTED-IP]" in s
+    parse_in = s.replace("[REDACTED-IP]", placeholder) if had_redacted else s
+    if parse_in.startswith("//"):
+        parsed = urlsplit(f"https:{parse_in}")
+    elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", parse_in):
+        parsed = urlsplit(parse_in)
+    elif parse_in.startswith(("/", "?", "#")):
+        parsed = urlsplit(parse_in)
     else:
-        parsed = urlsplit(f"https://{s}")
+        parsed = urlsplit(f"https://{parse_in}")
     path = parsed.path or "/"
     if not path.startswith("/"):
         path = f"/{path}"
     path_and_query = path + (f"?{parsed.query}" if parsed.query else "")
-    return parsed.netloc, path_and_query
+    netloc = parsed.netloc
+    if had_redacted:
+        netloc = netloc.replace(placeholder, "[REDACTED-IP]")
+        path_and_query = path_and_query.replace(placeholder, "[REDACTED-IP]")
+    return netloc, path_and_query
 
 
 def generate_hackerone(finding: dict, target: str) -> str:
@@ -1584,9 +1616,9 @@ def generate_sarif_report(
                 },
             }
 
-        uri = str(f.get("url") or target or "target").strip()
-        msg_title = str(f.get("title") or vtype)
-        desc = str(f.get("description") or "")
+        uri = _scrub_report_text(str(f.get("url") or target or "target").strip())
+        msg_title = _scrub_report_text(str(f.get("title") or vtype))
+        desc = _scrub_report_text(str(f.get("description") or ""))
         message = f"{msg_title}: {desc}" if desc and desc != msg_title else msg_title
         results.append(
             {
@@ -1608,7 +1640,7 @@ def generate_sarif_report(
             }
         )
 
-    run_props: dict = {"target": target}
+    run_props: dict = {"target": _scrub_report_text(target)}
     if isinstance(defensive_grade, dict):
         run_props["defensive_grade"] = defensive_grade
 

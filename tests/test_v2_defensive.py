@@ -1363,5 +1363,117 @@ def test_posture_audit_cors_xcto_referrer_crlf_privacy_and_rfc7208(monkeypatch):
     assert em_titles["DMARC Partial Enforcement (pct<100)"] == "LOW"
 
 
+def test_cycle222_recon_ssrf_redirects_nvd_privacy_and_reporter_md_sarif_guards(monkeypatch):
+    import socket
+    from modules.intel import nvd_cve
+    from modules.recon import recon
+    from modules import reporter
+
+    # 1. recon: SSRF / IMDS / .onion / .localdomain / scheme bypass & 302 redirect hop blocker + crt.sh spoof guard
+    for blocked in (
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data",
+        "https://metadata.google.internal/",
+        "node.onion",
+        "internal.localdomain",
+        "example.com\r\nX: 1",
+    ):
+        assert recon.is_private_or_internal_target(blocked) is True
+        fp = recon.fingerprint_headers(blocked)
+        assert "error" in fp
+        rb = recon.get_robots_txt(blocked)
+        assert "error" in rb
+
+    # DNS rebinding check in recon.is_private_or_internal_target
+    monkeypatch.setattr(
+        recon.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))],
+    )
+    assert recon.is_private_or_internal_target("rebind.example.org") is True
+    assert "error" in recon.fingerprint_headers("rebind.example.org")
+    monkeypatch.undo()
+
+    # 302 redirect to IMDS blocked by _safe_recon_get
+    redir_resp = MagicMock()
+    redir_resp.status_code = 302
+    redir_resp.headers = {"Location": "http://169.254.169.254/latest/meta-data/"}
+    monkeypatch.setattr(recon.requests, "get", lambda *a, **kw: redir_resp)
+    redir_err = recon.fingerprint_headers("https://public.example.org")
+    assert "Blocked HTTP redirect" in redir_err["error"]
+
+    # crt.sh ownership filter ignores sibling evil-example.com substring match
+    crt_resp = MagicMock()
+    crt_resp.status_code = 200
+    crt_resp.json.return_value = [
+        {"name_value": "*.api.example.org\nevil-example.org", "issuer_name": "CA", "entry_timestamp": "2026-12-01"}
+    ]
+    monkeypatch.setattr(recon.requests, "get", lambda *a, **kw: crt_resp)
+    subs = recon.enumerate_subdomains_crtsh("example.org")
+    assert [s["subdomain"] for s in subs] == ["api.example.org"]
+
+    # 2. nvd_cve: verify=True, allow_redirects=False, and API key / IP / path error scrubbing
+    captured_kw = {}
+
+    def _boom_nvd(*_a, **kw):
+        captured_kw.update(kw)
+        raise RuntimeError(r"Connect failed to 203.0.113.55 using C:\Users\abdelrahman\nvd.key with secret_nvd_999")
+
+    monkeypatch.setenv("NVD_API_KEY", "secret_nvd_999")
+    monkeypatch.setattr(nvd_cve.requests, "get", _boom_nvd)
+    cve_err = nvd_cve.lookup_cve("CVE-2026-0001")
+    assert captured_kw.get("allow_redirects") is False
+    assert "verify" in captured_kw
+    assert "203.0.113.55" not in cve_err["error"]
+    assert "abdelrahman" not in cve_err["error"]
+    assert "secret_nvd_999" not in cve_err["error"]
+    assert "[REDACTED-IP]" in cve_err["error"]
+    assert "[REDACTED-USER]" in cve_err["error"]
+    assert "[REDACTED-TOKEN]" in cve_err["error"]
+
+    # 3. reporter: _split_target_url handles [REDACTED-IP] safely, Markdown blocks table/fence breakout, SARIF scrubs secrets
+    netloc, pq = reporter._split_target_url("https://[REDACTED-IP]/login?next=1")
+    assert netloc == "[REDACTED-IP]"
+    assert pq == "/login?next=1"
+
+    findings = [{
+        "vuln_type": "Reflected XSS",
+        "severity": "HIGH",
+        "title": "XSS | Heading\n# FakeH1",
+        "url": r"https://203.0.113.44/search|q=`x`",
+        "parameter": "q|bad",
+        "payload": "x\n```\n<img src=x>",
+        "evidence": r"leaked C:\Users\abdelrahman\app.log sk-live-AbCdEf123456 203.0.113.44",
+        "evidence_snippet": "body\n```\nInjected",
+    }]
+    md = reporter.generate_markdown(findings, "https://203.0.113.44\n# H1Target")
+    assert "\n# H1Target" not in md
+    assert "\n# FakeH1" not in md
+    assert "'''\n<img" in md
+    assert "'''\nInjected" in md
+    assert "203.0.113.44" not in md
+    assert "abdelrahman" not in md
+    assert "sk-live-AbCdEf123456" not in md
+    assert "[REDACTED-IP]" in md
+
+    sarif = reporter.generate_sarif_report(
+        [{
+            "vuln_type": "Info Leak",
+            "severity": "MEDIUM",
+            "title": "Leak on 203.0.113.44",
+            "description": r"File C:\Users\abdelrahman\.env token=sk-live-AbCdEf123456",
+            "url": "https://203.0.113.44/api",
+        }],
+        "https://203.0.113.44",
+    )
+    sarif_str = str(sarif)
+    sarif_msg = sarif["runs"][0]["results"][0]["message"]["text"]
+    assert "203.0.113.44" not in sarif_str
+    assert "abdelrahman" not in sarif_msg
+    assert "sk-live-AbCdEf123456" not in sarif_str
+    assert "[REDACTED-IP]" in sarif_str
+    assert "[REDACTED-USER]" in sarif_msg
+
+
 
 
