@@ -28,6 +28,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from config import config
+from modules.scanner.scanner import _scrub_public_ips
 
 try:
     import dns.resolver  # type: ignore
@@ -36,6 +37,7 @@ except ImportError:
     _HAS_DNS = False
 
 _WEAK_CIPHER_RE = re.compile(r"(RC4|DES|3DES|NULL|EXPORT|MD5)", re.I)
+_SPF_LOOKUP_MECH_RE = re.compile(r"(?i)(?:^|\s)(?:[+\-~?]?(?:include|a|mx|ptr|exists)(?::|\b)|redirect=)")
 
 
 def _build_headers(user_agent: str | None = None) -> dict[str, str]:
@@ -128,7 +130,7 @@ def _extract_tls_socket_details(ssock: ssl.SSLSocket, hostname: str, result: dic
 def audit_tls_certificate(hostname: str, port: int = 443, timeout: float = 8.0) -> dict[str, Any]:
     """Inspect TLS protocol, cipher strength, and certificate expiration for hostname:port."""
     result: dict[str, Any] = {
-        "hostname": hostname,
+        "hostname": _scrub_public_ips(hostname),
         "port": port,
         "reachable": False,
         "protocol": None,
@@ -142,6 +144,9 @@ def audit_tls_certificate(hostname: str, port: int = 443, timeout: float = 8.0) 
         "cert_verified": False,
         "issues": [],
     }
+    if not hostname or any(ch in hostname for ch in ("\r", "\n", "\x00")):
+        result["error"] = "Invalid hostname: control characters rejected."
+        return result
     ctx = ssl.create_default_context()
     try:
         with socket.create_connection((hostname, port), timeout=timeout) as sock:
@@ -167,7 +172,7 @@ def audit_tls_certificate(hostname: str, port: int = 443, timeout: float = 8.0) 
         except Exception:
             pass
     except Exception as exc:
-        result["error"] = str(exc)
+        result["error"] = _scrub_public_ips(str(exc))
         return result
 
     if result["protocol"] in ("TLSv1", "TLSv1.1", "SSLv3", "SSLv2"):
@@ -196,12 +201,15 @@ def audit_tls_certificate(hostname: str, port: int = 443, timeout: float = 8.0) 
 def check_https_redirect(hostname: str, timeout: float = 6.0) -> dict[str, Any]:
     """Passively verify whether plain HTTP redirects to HTTPS."""
     out: dict[str, Any] = {
-        "hostname": hostname,
+        "hostname": _scrub_public_ips(hostname),
         "redirects_to_https": None,
         "status_code": None,
         "location": "",
         "issues": [],
     }
+    if not hostname or any(ch in hostname for ch in ("\r", "\n", "\x00")):
+        out["error"] = "Invalid hostname: control characters rejected."
+        return out
     host_fmt = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
     try:
         resp = requests.get(
@@ -212,13 +220,13 @@ def check_https_redirect(hostname: str, timeout: float = 6.0) -> dict[str, Any]:
         )
         out["status_code"] = resp.status_code
         loc = resp.headers.get("Location", "")
-        out["location"] = loc
+        out["location"] = _scrub_public_ips(loc)
         if resp.status_code == 200:
             out["redirects_to_https"] = False
             out["issues"].append((
                 "MEDIUM",
                 "No HTTP-to-HTTPS Redirect",
-                f"Plain HTTP on {hostname} responded HTTP 200 without redirecting clients to HTTPS.",
+                f"Plain HTTP on {_scrub_public_ips(hostname)} responded HTTP 200 without redirecting clients to HTTPS.",
                 5.3,
             ))
         elif 300 <= resp.status_code < 400:
@@ -229,11 +237,11 @@ def check_https_redirect(hostname: str, timeout: float = 6.0) -> dict[str, Any]:
                 out["issues"].append((
                     "MEDIUM",
                     "No HTTP-to-HTTPS Redirect",
-                    f"Plain HTTP on {hostname} redirected to `{loc}` instead of an HTTPS URL.",
+                    f"Plain HTTP on {_scrub_public_ips(hostname)} redirected to `{out['location']}` instead of an HTTPS URL.",
                     5.3,
                 ))
     except Exception as exc:
-        out["error"] = str(exc)
+        out["error"] = _scrub_public_ips(str(exc))
     return out
 
 
@@ -319,7 +327,7 @@ def audit_http_posture(
 ) -> dict[str, Any]:
     """Audit HTTP security headers, HSTS/CSP quality, isolation headers, disclosure, and cookie flags."""
     out: dict[str, Any] = {
-        "url": target_url,
+        "url": _scrub_public_ips(target_url),
         "status_code": None,
         "html_body": "",
         "headers_present": {},
@@ -330,6 +338,10 @@ def audit_http_posture(
         "server_leaks": {},
         "issues": [],
     }
+    low_target = (target_url or "").lower()
+    if any(ch in (target_url or "") for ch in ("\r", "\n", "\x00")) or "%0d" in low_target or "%0a" in low_target or "%00" in low_target:
+        out["error"] = "Target URL rejected: CR/LF/NUL control characters detected."
+        return out
     eff_verify = config.get("verify_ssl", True) if verify_ssl is None else verify_ssl
     req_headers = _build_headers(user_agent)
 
@@ -346,7 +358,7 @@ def audit_http_posture(
             out["html_body"] = resp.text[:250000]
         hdrs = {k.lower(): v for k, v in resp.headers.items()}
     except Exception as exc:
-        out["error"] = str(exc)
+        out["error"] = _scrub_public_ips(str(exc))
         return out
 
     required_headers = [
@@ -366,7 +378,7 @@ def audit_http_posture(
 
     for key, label, sev, cvss, rec in required_headers:
         if str(hdrs.get(key) or "").strip():
-            out["headers_present"][label] = hdrs[key]
+            out["headers_present"][label] = _scrub_public_ips(str(hdrs[key]))
         else:
             out["headers_missing"].append(label)
             out["issues"].append((sev, f"Missing Security Header: {label}", rec, cvss))
@@ -379,9 +391,35 @@ def audit_http_posture(
     ]
     for key, label, rec in advisory_headers:
         if str(hdrs.get(key) or "").strip():
-            out["headers_present"][label] = hdrs[key]
+            out["headers_present"][label] = _scrub_public_ips(str(hdrs[key]))
         else:
             out["issues"].append(("INFO", f"Missing Advisory Header: {label}", rec, 0.0))
+
+    xcto_val = str(hdrs.get("x-content-type-options") or "").strip().lower()
+    if xcto_val and xcto_val != "nosniff":
+        out["issues"].append((
+            "LOW",
+            "Weak X-Content-Type-Options Header",
+            f"Expected `nosniff`, but found `{_scrub_public_ips(xcto_val)}`.",
+            3.1,
+        ))
+    ref_val = str(hdrs.get("referrer-policy") or "").strip().lower()
+    if ref_val == "unsafe-url":
+        out["issues"].append((
+            "LOW",
+            "Weak Referrer-Policy (unsafe-url)",
+            "Referrer-Policy `unsafe-url` leaks full path/query URLs across origins.",
+            3.1,
+        ))
+    acao_val = str(hdrs.get("access-control-allow-origin") or "").strip()
+    acac_val = str(hdrs.get("access-control-allow-credentials") or "").strip().lower()
+    if acao_val == "*" and acac_val == "true":
+        out["issues"].append((
+            "MEDIUM",
+            "Permissive CORS Policy (Wildcard + Credentials)",
+            "Access-Control-Allow-Origin: * combined with Allow-Credentials: true weakens cross-origin isolation.",
+            6.5,
+        ))
 
     # HSTS quality checks
     hsts_val = str(hdrs.get("strict-transport-security") or "").strip()
@@ -422,11 +460,12 @@ def audit_http_posture(
 
     for leak_hdr in ("server", "x-powered-by", "x-aspnet-version"):
         if leak_hdr in hdrs:
-            out["server_leaks"][leak_hdr] = hdrs[leak_hdr]
+            safe_val = _scrub_public_ips(str(hdrs[leak_hdr]))
+            out["server_leaks"][leak_hdr] = safe_val
             out["issues"].append((
                 "INFO",
                 f"Technology Header Disclosure ({leak_hdr})",
-                f"Header `{leak_hdr}: {hdrs[leak_hdr]}` exposes server/runtime details.",
+                f"Header `{leak_hdr}: {safe_val}` exposes server/runtime details.",
                 0.0,
             ))
 
@@ -524,6 +563,15 @@ def audit_email_security(domain: str) -> dict[str, Any]:
                 f"SPF record `{out['spf']}` uses neutral `?all` or omits a terminal `~all`/`-all` mechanism.",
                 3.1,
             ))
+        spf_lookups = len(_SPF_LOOKUP_MECH_RE.findall(out["spf"]))
+        out["spf_lookup_count"] = spf_lookups
+        if spf_lookups > 10:
+            out["issues"].append((
+                "MEDIUM",
+                "SPF Exceeds 10-Lookup Limit (RFC 7208)",
+                f"SPF record `{out['spf']}` triggers {spf_lookups} DNS lookups (>10 max per RFC 7208).",
+                5.0,
+            ))
 
     try:
         dmarc_ans = resolver.resolve(f"_dmarc.{root}", "TXT")
@@ -564,6 +612,14 @@ def audit_email_security(domain: str) -> dict[str, Any]:
                 "DMARC Missing Aggregate Reporting (rua=)",
                 f"DMARC record `{out['dmarc']}` does not specify a `rua=` aggregate reporting URI.",
                 0.0,
+            ))
+        pct_match = re.search(r"(?:^|;\s*)pct\s*=\s*(\d+)\b", dmarc_lower)
+        if pct_match and int(pct_match.group(1)) < 100:
+            out["issues"].append((
+                "LOW",
+                "DMARC Partial Enforcement (pct<100)",
+                f"DMARC record applies enforcement to only pct={pct_match.group(1)}% of mail.",
+                2.6,
             ))
 
     try:

@@ -1256,5 +1256,112 @@ def test_scanner_privacy_idempotency_and_free_apis_metadata_error_redaction(monk
     assert "[REDACTED-USER]" in vt_err["error"]
 
 
+def test_scanner_prose_linux_home_and_intel_ipv6_dns_rebinding_guards(monkeypatch):
+    from modules.intel import github_search
+
+    raw = (
+        "Token bucket ok; Basic docs ready; bind=0.0.0.0:8080; home=/home/abdelrahman/bin; "
+        "--password=\"qSec!\" {\"client_secret\": \"sec_12345\", \"Proxy-Authorization\": \"Basic dXNlcjpwYXNz\"} "
+        "x-goog-api-key: raw_goog_1 Authorization: raw_hdr_2 "
+        "ci=ghs_serviceToken1234 pat=github_pat_1234567890abcd hf=hf_abcdef123456"
+    )
+    once = scanner._scrub_public_ips(raw)
+    assert scanner._scrub_public_ips(once) == once
+    assert "Token bucket ok" in once
+    assert "Basic docs ready" in once
+    assert "bind=0.0.0.0:8080" in once
+    assert "/home/[REDACTED-USER]/bin" in once
+    assert "abdelrahman" not in once
+    for leaked in ("qSec!", "sec_12345", "dXNlcjpwYXNz", "raw_goog_1", "raw_hdr_2", "ghs_serviceToken1234", "github_pat_1234567890abcd", "hf_abcdef123456"):
+        assert leaked not in once
+
+    # Mapped IPv6 & dual-stack getaddrinfo rebinding (AAAA -> fd00:ec2::254 / ::1) blocked before lookup
+    assert free_apis._is_private_or_internal("::ffff:169.254.169.254") is True
+    assert free_apis._is_private_or_internal("::ffff:100.64.0.1") is True
+
+    monkeypatch.setattr(free_apis.socket, "gethostbyname", lambda host: "93.184.216.34")
+    monkeypatch.setattr(
+        free_apis.socket,
+        "getaddrinfo",
+        lambda *a, **kw: [(free_apis.socket.AF_INET6, free_apis.socket.SOCK_STREAM, 0, "", ("fd00:ec2::254", 0, 0, 0))],
+    )
+    assert free_apis.query_abuseipdb("rebind6.example.test", "ab_key") == {
+        "enabled": False,
+        "reason": "Private or internal target blocked from external lookup",
+    }
+    monkeypatch.setitem(github_search.config, "github_token", "ghp_TestToken123456")
+    assert github_search.search_secrets_patterns("rebind6.example.test") == []
+
+    gh_err = github_search._scrub_error("2001:db8::1 Bearer ghs_serviceToken1234 C:\\Users\\abdelrahman\\k.log")
+    assert "2001:db8::1" not in gh_err
+    assert "ghs_serviceToken1234" not in gh_err
+    assert "abdelrahman" not in gh_err
+    assert "[REDACTED-IP]" in gh_err
+    assert "[REDACTED-TOKEN]" in gh_err
+    assert "[REDACTED-USER]" in gh_err
+
+
+def test_posture_audit_cors_xcto_referrer_crlf_privacy_and_rfc7208(monkeypatch):
+    # 1. CRLF / NUL control characters rejected in check_https_redirect, audit_tls_certificate, audit_http_posture
+    bad_redir = posture_audit.check_https_redirect("example.com\r\nX-Injected: 1")
+    assert "control characters" in bad_redir["error"]
+    bad_tls = posture_audit.audit_tls_certificate("example.com\n")
+    assert "control characters" in bad_tls["error"]
+    bad_http = posture_audit.audit_http_posture("https://example.com/ok%0d%0aSet-Cookie:a=1")
+    assert "control characters" in bad_http["error"]
+
+    # 2. HTTP posture flags permissive CORS (* + credentials), wrong XCTO, unsafe-url referrer, and scrubs public IPs
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.text = "<html></html>"
+    fake_resp.cookies = []
+    fake_resp.headers = {
+        "Content-Type": "text/html",
+        "X-Content-Type-Options": "allow",
+        "Referrer-Policy": "unsafe-url",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Credentials": "true",
+        "Server": "nginx/203.0.113.44",
+    }
+    monkeypatch.setattr(posture_audit.requests, "get", lambda *a, **kw: fake_resp)
+    res = posture_audit.audit_http_posture("https://ghp_1234567890abcdef@203.0.113.44/app")
+    titles = {t: sev for sev, t, *_ in res["issues"]}
+    assert titles["Permissive CORS Policy (Wildcard + Credentials)"] == "MEDIUM"
+    assert titles["Weak X-Content-Type-Options Header"] == "LOW"
+    assert titles["Weak Referrer-Policy (unsafe-url)"] == "LOW"
+    assert "203.0.113.44" not in res["url"]
+    assert "ghp_1234567890abcdef" not in res["url"]
+    assert "203.0.113.44" not in res["server_leaks"]["server"]
+    assert "[REDACTED-IP]" in res["server_leaks"]["server"]
+
+    # 3. RFC 7208 >10-lookup SPF and DMARC pct<100 flagged in audit_email_security
+    monkeypatch.setattr(posture_audit, "_HAS_DNS", True)
+
+    class _Rec:
+        def __init__(self, text: str = "", exchange: str = ""):
+            self.strings = [text.encode("utf-8")]
+            self.exchange = exchange
+
+    class _ResolverOver:
+        lifetime = 5.0
+
+        def resolve(self, qname: str, rtype: str):
+            if rtype == "MX":
+                return [_Rec(exchange="mx.example.org.")]
+            if rtype == "TXT" and qname == "example.org":
+                inc = " ".join(f"include:s{i}.example.net" for i in range(11))
+                return [_Rec(f"v=spf1 {inc} -all")]
+            if rtype == "TXT" and qname == "_dmarc.example.org":
+                return [_Rec("v=DMARC1; p=quarantine; pct=25; rua=mailto:sec@example.org")]
+            return []
+
+    monkeypatch.setattr(posture_audit.dns.resolver, "Resolver", _ResolverOver)
+    em = posture_audit.audit_email_security("example.org")
+    em_titles = {t: sev for sev, t, *_ in em["issues"]}
+    assert em["spf_lookup_count"] == 11
+    assert em_titles["SPF Exceeds 10-Lookup Limit (RFC 7208)"] == "MEDIUM"
+    assert em_titles["DMARC Partial Enforcement (pct<100)"] == "LOW"
+
+
 
 

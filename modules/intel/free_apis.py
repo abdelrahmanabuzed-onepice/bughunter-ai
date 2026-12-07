@@ -50,7 +50,10 @@ def _is_private_or_internal(host: str) -> bool:
     if clean == "localhost" or clean in _CLOUD_METADATA_HOSTS or any(clean.endswith(sfx) for sfx in _INTERNAL_SUFFIXES):
         return True
     try:
-        addr = ipaddress.ip_address(clean.strip("[]"))
+        addr = ipaddress.ip_address(clean.strip("[]").split("%", 1)[0])
+        mapped = getattr(addr, "ipv4_mapped", None)
+        if mapped is not None:
+            addr = mapped
         if (
             addr.is_loopback
             or addr.is_link_local
@@ -74,12 +77,21 @@ def _is_private_or_internal(host: str) -> bool:
 
 
 def _resolves_to_private(host: str) -> bool:
-    """Return True only if hostname actively resolves to a private/loopback/metadata IP."""
+    """Return True if *host* resolves via IPv4 or IPv6 DNS records to a private/loopback/metadata IP."""
     try:
         ip = socket.gethostbyname(host)
-        return _is_private_or_internal(ip)
+        if _is_private_or_internal(ip):
+            return True
     except OSError:
-        return False
+        pass
+    try:
+        for info in socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM):
+            resolved = info[4][0]
+            if _is_private_or_internal(resolved):
+                return True
+    except OSError:
+        pass
+    return False
 
 
 def _scrub_intel_error(err: Any, secret: str = "") -> str:
@@ -173,7 +185,7 @@ def query_abuseipdb(domain: str, api_key: str, timeout: float = 8.0) -> dict[str
     if not api_key:
         return {"enabled": False, "reason": "No AbuseIPDB API key configured"}
     host = _extract_clean_host(domain)
-    if _is_private_or_internal(host):
+    if _is_private_or_internal(host) or _resolves_to_private(host):
         return {"enabled": False, "reason": "Private or internal target blocked from external lookup"}
 
     try:
@@ -207,7 +219,7 @@ def query_greynoise(domain: str, api_key: str, timeout: float = 8.0) -> dict[str
     if not api_key:
         return {"enabled": False, "reason": "No GreyNoise API key configured"}
     host = _extract_clean_host(domain)
-    if _is_private_or_internal(host):
+    if _is_private_or_internal(host) or _resolves_to_private(host):
         return {"enabled": False, "reason": "Private or internal target blocked from external lookup"}
 
     try:

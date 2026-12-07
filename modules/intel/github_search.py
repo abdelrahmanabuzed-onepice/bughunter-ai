@@ -6,7 +6,6 @@ Searches for defensive security tools and leaked credential exposure referencing
 
 from __future__ import annotations
 
-import ipaddress
 import os
 import re
 import sys
@@ -16,23 +15,14 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from config import config
-from modules.intel.free_apis import _extract_clean_host, _is_private_or_internal
+from modules.intel.free_apis import _extract_clean_host, _is_private_or_internal, _resolves_to_private
+from modules.scanner.scanner import _scrub_public_ips
 
 GH_API = "https://api.github.com"
 
-_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
-_TOKEN_RE = re.compile(
-    r"\b(?:ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|"
-    r"nvapi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,}|csk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,})\b"
-)
-_BEARER_RE = re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._\-+/=]{8,}")
-_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
-_LOCAL_NETS = (
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("169.254.0.0/16"),
+_TOKEN_ALIAS_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|"
+    r"nvapi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,})\b"
 )
 
 _SECRET_QUERY_TERMS: tuple[tuple[str, str], ...] = (
@@ -46,23 +36,9 @@ _SECRET_QUERY_TERMS: tuple[tuple[str, str], ...] = (
 
 
 def _scrub_error(text: Any) -> str:
-    """Redact credentials, API tokens, and non-local IPv4s from error messages."""
-    raw = str(text or "")
-    cleaned = _USERINFO_RE.sub(r"\1[REDACTED]@", raw)
-    cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _TOKEN_RE.sub("[REDACTED-TOKEN]", cleaned)
-
-    def _sub_ip(match: re.Match[str]) -> str:
-        ip_tok = match.group(0)
-        try:
-            addr = ipaddress.ip_address(ip_tok)
-            if isinstance(addr, ipaddress.IPv4Address) and any(addr in net for net in _LOCAL_NETS):
-                return ip_tok
-        except ValueError:
-            return ip_tok
-        return "[REDACTED-IP]"
-
-    return _IPV4_RE.sub(_sub_ip, cleaned)
+    """Redact credentials, API tokens, Windows/Linux paths, and public IPv4/IPv6 from errors."""
+    raw = _TOKEN_ALIAS_RE.sub("[REDACTED-TOKEN]", str(text or ""))
+    return _scrub_public_ips(raw)
 
 
 def _headers() -> dict[str, str]:
@@ -186,7 +162,7 @@ def search_secrets_patterns(domain: str, max_queries: int = 4) -> list[dict[str,
     if not config.get("github_token"):
         return []
     clean_host = _extract_clean_host(domain)
-    if _is_private_or_internal(clean_host):
+    if _is_private_or_internal(clean_host) or _resolves_to_private(clean_host):
         return []
 
     limit = max(1, min(int(max_queries), len(_SECRET_QUERY_TERMS)))
