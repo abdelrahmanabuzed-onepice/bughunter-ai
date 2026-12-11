@@ -43,8 +43,22 @@ _INTERNAL_SUFFIXES = (
     ".corp",
     ".intranet",
 )
-_CLOUD_IMDS_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data", "metadata"})
-_CLOUD_IMDS_IPS = frozenset({"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254"})
+_CLOUD_IMDS_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "metadata.tencentyun.com",
+    "instance-data",
+    "metadata",
+})
+_CLOUD_IMDS_IPS = frozenset({
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "168.63.129.16",
+    "192.0.0.192",
+    "fd00:ec2::254",
+})
 
 
 def _scrub_recon_text(text: str) -> str:
@@ -95,10 +109,18 @@ def get_headers() -> dict[str, str]:
 
 def is_private_or_internal_target(hostname: str) -> bool:
     """Return True if hostname/URL has control chars, non-HTTP scheme, internal suffixes, or private/IMDS IP."""
-    raw_in = (hostname or "").strip()
-    low_in = raw_in.lower()
-    if not raw_in or any(ch in raw_in for ch in ("\r", "\n", "\x00")) or "%0d" in low_in or "%0a" in low_in or "%00" in low_in:
+    if not isinstance(hostname, str):
         return True
+    orig = hostname
+    low_orig = orig.lower()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in orig) or any(
+        tok in low_orig for tok in ("%00", "%09", "%0a", "%0d")
+    ):
+        return True
+    raw_in = orig.strip()
+    if not raw_in:
+        return True
+    low_in = raw_in.lower()
 
     raw = low_in
     if "://" in raw:
@@ -120,12 +142,17 @@ def is_private_or_internal_target(hostname: str) -> bool:
         host = raw
 
     host = host.split("%", 1)[0].rstrip(".")
-    if not host or host == "localhost" or host in _CLOUD_IMDS_HOSTS or host.endswith(_INTERNAL_SUFFIXES):
+    if not host or any(ch.isspace() for ch in host) or host == "localhost" or host in _CLOUD_IMDS_HOSTS or host.endswith(_INTERNAL_SUFFIXES):
         return True
 
     try:
         return _is_disallowed_ip_obj(ipaddress.ip_address(host))
     except ValueError:
+        try:
+            packed = socket.inet_aton(host)
+            return _is_disallowed_ip_obj(ipaddress.IPv4Address(packed))
+        except OSError:
+            pass
         return _resolves_to_private(host)
 
 

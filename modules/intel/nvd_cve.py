@@ -7,6 +7,7 @@ NVD / CVE & CISA KEV Threat Intelligence Module (v2.0) — 100% Free
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
@@ -40,6 +41,19 @@ def _scrub_nvd_error(text: str) -> str:
     return cleaned
 
 
+def _safe_nvd_timeout(default: float = 10.0) -> float:
+    raw = config.get("timeout", default)
+    if isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(val) or val <= 0:
+        return default
+    return max(0.5, min(val, 30.0))
+
+
 def _nvd_headers() -> dict[str, str]:
     headers = {"User-Agent": config["user_agent"]}
     api_key = (config.get("nvd_api_key") or os.environ.get("NVD_API_KEY") or "").strip()
@@ -68,12 +82,15 @@ def get_kev_catalog(force_refresh: bool = False) -> dict[str, dict]:
         resp = requests.get(
             CISA_KEV_URL,
             headers={"User-Agent": config["user_agent"]},
-            timeout=10,
+            timeout=_safe_nvd_timeout(10.0),
             verify=config.get("verify_ssl", True),
             allow_redirects=False,
         )
         if resp.status_code == 200:
-            vulns = resp.json().get("vulnerabilities", [])
+            payload = resp.json()
+            vulns = payload.get("vulnerabilities", []) if isinstance(payload, dict) else []
+            if not isinstance(vulns, list):
+                vulns = []
             kev_map = {
                 v.get("cveID", "").upper(): {
                     "vendor": v.get("vendorProject", ""),
@@ -111,14 +128,14 @@ def lookup_cve(cve_id: str) -> dict:
             NVD_API,
             params={"cveId": cid},
             headers=_nvd_headers(),
-            timeout=config["timeout"],
+            timeout=_safe_nvd_timeout(10.0),
             verify=config.get("verify_ssl", True),
             allow_redirects=False,
         )
         if resp.status_code == 200:
             data = resp.json()
-            vulns = data.get("vulnerabilities", [])
-            if vulns:
+            vulns = data.get("vulnerabilities", []) if isinstance(data, dict) else []
+            if isinstance(vulns, list) and vulns and isinstance(vulns[0], dict) and isinstance(vulns[0].get("cve"), dict):
                 kev_map = get_kev_catalog()
                 parsed = _parse_cve(vulns[0]["cve"], kev_map=kev_map)
                 with _CACHE_LOCK:
@@ -151,9 +168,12 @@ def search_cves(keyword: str, results_per_page: int = 10) -> list[dict]:
             allow_redirects=False,
         )
         if resp.status_code == 200:
-            vulns = resp.json().get("vulnerabilities", [])
+            data = resp.json()
+            vulns = data.get("vulnerabilities", []) if isinstance(data, dict) else []
+            if not isinstance(vulns, list):
+                vulns = []
             kev_map = get_kev_catalog()
-            parsed = prioritize_cves([_parse_cve(v["cve"], kev_map=kev_map) for v in vulns])
+            parsed = prioritize_cves([_parse_cve(v["cve"], kev_map=kev_map) for v in vulns if isinstance(v, dict) and isinstance(v.get("cve"), dict)])
             with _CACHE_LOCK:
                 _NVD_CACHE[cache_key] = (time.time(), parsed)
             return parsed
@@ -184,9 +204,12 @@ def get_recent_cves(days: int = 7, results: int = 15) -> list[dict]:
             allow_redirects=False,
         )
         if resp.status_code == 200:
-            vulns = resp.json().get("vulnerabilities", [])
+            data = resp.json()
+            vulns = data.get("vulnerabilities", []) if isinstance(data, dict) else []
+            if not isinstance(vulns, list):
+                vulns = []
             kev_map = get_kev_catalog()
-            return prioritize_cves([_parse_cve(v["cve"], kev_map=kev_map) for v in vulns])
+            return prioritize_cves([_parse_cve(v["cve"], kev_map=kev_map) for v in vulns if isinstance(v, dict) and isinstance(v.get("cve"), dict)])
     except Exception as e:
         return [{"error": _scrub_nvd_error(str(e))}]
     return []

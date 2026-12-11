@@ -113,9 +113,15 @@ class HuntPipeline:
         self.base_url = norm["base_url"]
 
         # Output folder: reports/<domain>_<date>/
+        from modules.reporter import _has_symlink_or_reparse_ancestor, _is_symlink_or_reparse, _scrub_report_text
+
         ts = datetime.now().strftime("%Y%m%d_%H%M")
         self.out_dir = os.path.join(output_dir, f"{norm['slug']}_{ts}")
+        if _is_symlink_or_reparse(self.out_dir) or _has_symlink_or_reparse_ancestor(self.out_dir):
+            raise ValueError(f"Refusing to use symlink or reparse output directory: {_scrub_report_text(self.out_dir)}")
         os.makedirs(self.out_dir, exist_ok=True)
+        if _is_symlink_or_reparse(self.out_dir) or _has_symlink_or_reparse_ancestor(self.out_dir):
+            raise ValueError(f"Refusing to use symlink or reparse output directory: {_scrub_report_text(self.out_dir)}")
 
         # Callbacks
         self.on_phase   = on_phase   or (lambda *a: None)
@@ -174,15 +180,16 @@ class HuntPipeline:
 
         self.session_id = new_session(self.target_url)
 
-        # Write target info file
-        info = {
-            "target": self.target_url,
-            "domain": self.domain,
-            "scan_started": datetime.now().isoformat(),
-            "output_dir": self.out_dir,
-        }
-        with open(os.path.join(self.out_dir, "target_info.json"), "w", encoding="utf-8") as f:
-            json.dump(info, f, indent=2)
+        # Write target info file atomically & safely scrubbed
+        self._save_json(
+            "target_info.json",
+            {
+                "target": self.target_url,
+                "domain": self.domain,
+                "scan_started": datetime.now().isoformat(),
+                "output_dir": self.out_dir,
+            },
+        )
 
         self.on_log(f"Session #{self.session_id} created", "success")
         self.on_phase("setup", "done")
@@ -725,8 +732,7 @@ Based on this defensive assessment, please:
             if ai_analysis:
                 md += f"\n\n---\n\n## 🤖 AI Defensive Remediation Analysis\n\n{ai_analysis}\n"
             md_path = os.path.join(self.out_dir, "report.md")
-            with open(md_path, "w", encoding="utf-8") as f:
-                f.write(md)
+            self._save_text("report.md", md)
 
             # Save HTML
             html = generate_html(
@@ -736,8 +742,7 @@ Based on this defensive assessment, please:
                 posture_report=self.posture_report,
             )
             html_path = os.path.join(self.out_dir, "report.html")
-            with open(html_path, "w", encoding="utf-8") as f:
-                f.write(html)
+            self._save_text("report.html", html)
 
             # Save findings & structured JSON report
             self._save_json("findings.json", vuln_findings)
@@ -762,8 +767,10 @@ Based on this defensive assessment, please:
             sarif_path = os.path.join(self.out_dir, "report.sarif")
 
             brief_path = os.path.join(self.out_dir, "doctor_summary.txt")
-            with open(brief_path, "w", encoding="utf-8") as f:
-                f.write(generate_doctor_brief(vuln_findings, self.target_url, defensive_grade=defensive_grade))
+            self._save_text(
+                "doctor_summary.txt",
+                generate_doctor_brief(vuln_findings, self.target_url, defensive_grade=defensive_grade),
+            )
 
             # Write summary
             summary = {
@@ -839,11 +846,13 @@ Based on this defensive assessment, please:
         return f
 
     def _save_json(self, filename: str, data):
+        from modules.reporter import _atomic_write_text, _scrub_report_obj
+
         path = os.path.join(self.out_dir, filename)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, default=str)
+        _atomic_write_text(path, json.dumps(_scrub_report_obj(data), indent=2, ensure_ascii=False, default=str))
 
     def _save_text(self, filename: str, text: str):
+        from modules.reporter import _atomic_write_text
+
         path = os.path.join(self.out_dir, filename)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
+        _atomic_write_text(path, text)

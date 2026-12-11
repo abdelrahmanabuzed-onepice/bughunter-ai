@@ -776,7 +776,7 @@ class BugHunterApp(ctk.CTk):
 
             self._safe_after(0, update_ui)
         except Exception as exc:
-            self._safe_after(0, lambda: self.terminal.log(f"Posture Audit error: {exc}", "error"))
+            self._safe_after(0, lambda e=exc: self.terminal.log(f"Posture Audit error: {e}", "error"))
 
     # ── Recon Tab ──────────────────────────────────────────────────────────────
 

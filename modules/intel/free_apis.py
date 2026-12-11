@@ -12,6 +12,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import ipaddress
+import math
 import socket
 import threading
 import time
@@ -21,16 +22,57 @@ import requests
 
 from modules.scanner.scanner import _scrub_public_ips
 
-_INTERNAL_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".home", ".corp", ".intranet")
-_CLOUD_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data"})
+_INTERNAL_SUFFIXES = (
+    ".local",
+    ".internal",
+    ".localhost",
+    ".lan",
+    ".home",
+    ".corp",
+    ".intranet",
+    ".localdomain",
+    ".home.arpa",
+    ".onion",
+    ".invalid",
+    ".arpa",
+)
+_CLOUD_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "metadata.tencentyun.com",
+    "instance-data",
+    "metadata",
+    "168.63.129.16",
+    "192.0.0.192",
+})
 _INTEL_LOCK = threading.RLock()
 _INTEL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _INTEL_CACHE_TTL = 900.0  # 15 minutes
 
 
+def _clamp_intel_timeout(timeout: float, default: float = 8.0) -> float:
+    if isinstance(timeout, bool):
+        return default
+    try:
+        val = float(timeout)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(val) or val <= 0:
+        return default
+    return max(0.5, min(val, 30.0))
+
+
 def _extract_clean_host(target: str) -> str:
     """Extract lowercase hostname cleanly from a raw domain, host:port, or full URL."""
-    raw = (target or "").strip()
+    if not isinstance(target, str):
+        return ""
+    orig = target
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in orig) or any(
+        tok in orig.lower() for tok in ("%0d", "%0a", "%00", "%09")
+    ):
+        return ""
+    raw = orig.strip()
     if not raw:
         return ""
     if "://" in raw:
@@ -43,9 +85,22 @@ def _extract_clean_host(target: str) -> str:
 
 
 def _is_private_or_internal(host: str) -> bool:
-    """Return True if *host* is localhost, private LAN/CGNAT/loopback/link-local, or internal suffix."""
-    clean = (host or "").strip().lower().rstrip(".")
-    if not clean:
+    """Return True if *host* is localhost, private LAN/CGNAT/loopback/link-local, or internal/malformed."""
+    if not isinstance(host, str):
+        return True
+    raw_orig = host
+    if any(ch in raw_orig for ch in ("\r", "\n", "\x00", "\t")) or any(
+        tok in raw_orig.lower() for tok in ("%0d", "%0a", "%00", "%09")
+    ):
+        return True
+    clean = raw_orig.strip().lower().rstrip(".")
+    if (
+        not clean
+        or any(
+            ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in ("/", "\\", "?", "#", "@")
+            for ch in clean
+        )
+    ):
         return True
     if clean == "localhost" or clean in _CLOUD_METADATA_HOSTS or any(clean.endswith(sfx) for sfx in _INTERNAL_SUFFIXES):
         return True
@@ -59,11 +114,13 @@ def _is_private_or_internal(host: str) -> bool:
             or addr.is_link_local
             or addr.is_multicast
             or addr.is_unspecified
+            or str(addr) in ("168.63.129.16", "192.0.0.192")
         ):
             return True
         if addr.version == 4:
             if (
-                addr in ipaddress.ip_network("10.0.0.0/8")
+                addr in ipaddress.ip_network("0.0.0.0/8")
+                or addr in ipaddress.ip_network("10.0.0.0/8")
                 or addr in ipaddress.ip_network("172.16.0.0/12")
                 or addr in ipaddress.ip_network("192.168.0.0/16")
                 or addr in ipaddress.ip_network("100.64.0.0/10")
@@ -73,6 +130,13 @@ def _is_private_or_internal(host: str) -> bool:
             return True
         return False
     except ValueError:
+        try:
+            packed = socket.inet_aton(clean)
+            alt_v4 = ipaddress.IPv4Address(packed)
+        except OSError:
+            alt_v4 = None
+        if alt_v4 is not None:
+            return _is_private_or_internal(str(alt_v4))
         return "." not in clean
 
 
@@ -121,6 +185,7 @@ def query_urlscan(domain: str, api_key: str = "", timeout: float = 8.0) -> dict[
     if _is_private_or_internal(host) or _resolves_to_private(host):
         return {"enabled": False, "reason": "Private or internal target blocked from external lookup"}
 
+    safe_timeout = _clamp_intel_timeout(timeout)
     headers = {"User-Agent": "BugHunterAI/2.0"}
     if api_key:
         headers["API-Key"] = api_key
@@ -129,21 +194,29 @@ def query_urlscan(domain: str, api_key: str = "", timeout: float = 8.0) -> dict[
             "https://urlscan.io/api/v1/search/",
             params={"q": f"domain:{host}", "size": 5},
             headers=headers,
-            timeout=timeout,
+            timeout=safe_timeout,
+            allow_redirects=False,
         )
         if resp.status_code != 200:
             return {"enabled": True, "error": f"HTTP {resp.status_code}"}
-        results = resp.json().get("results", [])
-        latest = results[0] if results else {}
-        page = latest.get("page", {})
-        verdicts = latest.get("verdicts", {}).get("overall", {})
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            return {"enabled": True, "error": "Invalid JSON response"}
+        results = payload.get("results", [])
+        if not isinstance(results, list):
+            results = []
+        latest = results[0] if results and isinstance(results[0], dict) else {}
+        page = latest.get("page") if isinstance(latest.get("page"), dict) else {}
+        verdicts_obj = latest.get("verdicts") if isinstance(latest.get("verdicts"), dict) else {}
+        verdicts = verdicts_obj.get("overall") if isinstance(verdicts_obj.get("overall"), dict) else {}
+        task_obj = latest.get("task") if isinstance(latest.get("task"), dict) else {}
         return {
             "enabled": True,
             "total_scans": len(results),
-            "last_scan": latest.get("task", {}).get("time", ""),
+            "last_scan": task_obj.get("time", ""),
             "server": page.get("server", ""),
             "ip": page.get("ip", ""),
-            "malicious": bool(verdicts.get("malicious", False)),
+            "malicious": verdicts.get("malicious") is True,
             "score": verdicts.get("score", 0),
         }
     except Exception as exc:
@@ -158,23 +231,30 @@ def query_virustotal_domain(domain: str, api_key: str, timeout: float = 8.0) -> 
     if _is_private_or_internal(host) or _resolves_to_private(host):
         return {"enabled": False, "reason": "Private or internal target blocked from external lookup"}
 
+    safe_timeout = _clamp_intel_timeout(timeout)
     try:
         resp = requests.get(
             f"https://www.virustotal.com/api/v3/domains/{host}",
             headers={"x-apikey": api_key, "User-Agent": "BugHunterAI/2.0"},
-            timeout=timeout,
+            timeout=safe_timeout,
+            allow_redirects=False,
         )
         if resp.status_code != 200:
             return {"enabled": True, "error": f"HTTP {resp.status_code}"}
-        attrs = resp.json().get("data", {}).get("attributes", {})
-        stats = attrs.get("last_analysis_stats", {})
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            return {"enabled": True, "error": "Invalid JSON response"}
+        data_obj = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        attrs = data_obj.get("attributes") if isinstance(data_obj.get("attributes"), dict) else {}
+        stats = attrs.get("last_analysis_stats") if isinstance(attrs.get("last_analysis_stats"), dict) else {}
+        cats = attrs.get("categories") if isinstance(attrs.get("categories"), dict) else {}
         return {
             "enabled": True,
             "reputation": attrs.get("reputation", 0),
             "malicious": stats.get("malicious", 0),
             "suspicious": stats.get("suspicious", 0),
             "harmless": stats.get("harmless", 0),
-            "categories": list((attrs.get("categories") or {}).values())[:5],
+            "categories": list(cats.values())[:5],
         }
     except Exception as exc:
         return {"enabled": True, "error": _scrub_intel_error(exc, api_key)}
@@ -193,15 +273,20 @@ def query_abuseipdb(domain: str, api_key: str, timeout: float = 8.0) -> dict[str
         if _is_private_or_internal(ip):
             return {"enabled": False, "reason": "Resolved IP is private/internal; blocked from external lookup"}
 
+        safe_timeout = _clamp_intel_timeout(timeout)
         resp = requests.get(
             "https://api.abuseipdb.com/api/v2/check",
             params={"ipAddress": ip, "maxAgeInDays": 90},
             headers={"Key": api_key, "Accept": "application/json"},
-            timeout=timeout,
+            timeout=safe_timeout,
+            allow_redirects=False,
         )
         if resp.status_code != 200:
             return {"enabled": True, "ip": ip, "error": f"HTTP {resp.status_code}"}
-        data = resp.json().get("data", {})
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            return {"enabled": True, "ip": ip, "error": "Invalid JSON response"}
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         return {
             "enabled": True,
             "ip": ip,
@@ -227,6 +312,7 @@ def query_greynoise(domain: str, api_key: str, timeout: float = 8.0) -> dict[str
         if _is_private_or_internal(ip):
             return {"enabled": False, "reason": "Resolved IP is private/internal; blocked from external lookup"}
 
+        safe_timeout = _clamp_intel_timeout(timeout)
         resp = requests.get(
             f"https://api.greynoise.io/v3/community/{ip}",
             headers={
@@ -234,15 +320,17 @@ def query_greynoise(domain: str, api_key: str, timeout: float = 8.0) -> dict[str
                 "Accept": "application/json",
                 "User-Agent": "BugHunterAI/2.0",
             },
-            timeout=timeout,
+            timeout=safe_timeout,
+            allow_redirects=False,
         )
         if resp.status_code == 200:
-            data = resp.json() or {}
+            raw_json = resp.json()
+            data = raw_json if isinstance(raw_json, dict) else {}
             return {
                 "enabled": True,
                 "ip": ip,
-                "noise": bool(data.get("noise", False)),
-                "riot": bool(data.get("riot", False)),
+                "noise": data.get("noise") is True,
+                "riot": data.get("riot") is True,
                 "classification": str(data.get("classification", "unknown")),
                 "name": str(data.get("name", "")),
                 "link": str(data.get("link", "")),
@@ -311,13 +399,14 @@ def run_free_intel_apis(
         "findings": [],
     }
 
+    safe_intel_url = _scrub_public_ips(f"https://{clean_host}")
     if us.get("enabled") and not us.get("error") and us.get("malicious") is True:
         out["findings"].append({
             "vuln_type": "Threat Intelligence",
             "severity": "MEDIUM",
-            "title": f"urlscan.io Flagged Domain Malicious (score={us.get('score', 0)})",
-            "description": f"Latest urlscan.io verdict marked {clean_host} as malicious (last_scan={us.get('last_scan', 'N/A')}).",
-            "url": f"https://{clean_host}",
+            "title": _scrub_public_ips(f"urlscan.io Flagged Domain Malicious (score={us.get('score', 0)})"),
+            "description": _scrub_public_ips(f"Latest urlscan.io verdict marked {clean_host} as malicious (last_scan={us.get('last_scan', 'N/A')})."),
+            "url": safe_intel_url,
             "cvss_score": 5.3,
         })
 
@@ -325,9 +414,9 @@ def run_free_intel_apis(
         out["findings"].append({
             "vuln_type": "Threat Intelligence",
             "severity": "MEDIUM" if vt.get("malicious", 0) > 0 else "LOW",
-            "title": f"VirusTotal Flagged Domain ({vt.get('malicious', 0)} malicious, {vt.get('suspicious', 0)} suspicious)",
-            "description": f"VirusTotal reputation={vt.get('reputation', 0)}; categories={vt.get('categories', [])}.",
-            "url": f"https://{clean_host}",
+            "title": _scrub_public_ips(f"VirusTotal Flagged Domain ({vt.get('malicious', 0)} malicious, {vt.get('suspicious', 0)} suspicious)"),
+            "description": _scrub_public_ips(f"VirusTotal reputation={vt.get('reputation', 0)}; categories={vt.get('categories', [])}."),
+            "url": safe_intel_url,
             "cvss_score": 5.0 if vt.get("malicious", 0) > 0 else 3.0,
         })
 
@@ -335,9 +424,9 @@ def run_free_intel_apis(
         out["findings"].append({
             "vuln_type": "Threat Intelligence",
             "severity": "LOW",
-            "title": f"AbuseIPDB Confidence {ab.get('abuse_confidence_score')}% ({ab.get('total_reports', 0)} reports)",
-            "description": f"Hosting IP ({ab.get('isp', 'Unknown')}, {ab.get('country', '')}) has prior abuse reports.",
-            "url": f"https://{clean_host}",
+            "title": _scrub_public_ips(f"AbuseIPDB Confidence {ab.get('abuse_confidence_score')}% ({ab.get('total_reports', 0)} reports)"),
+            "description": _scrub_public_ips(f"Hosting IP ({ab.get('isp', 'Unknown')}, {ab.get('country', '')}) has prior abuse reports."),
+            "url": safe_intel_url,
             "cvss_score": 3.5,
         })
 
@@ -345,9 +434,9 @@ def run_free_intel_apis(
         out["findings"].append({
             "vuln_type": "Threat Intelligence",
             "severity": "MEDIUM",
-            "title": f"GreyNoise Classified Hosting IP as Malicious ({gn.get('name') or 'Unknown'})",
-            "description": f"GreyNoise observed scanning/malicious activity for hosting IP (last_seen={gn.get('last_seen', 'N/A')}). {gn.get('message', '')}".strip(),
-            "url": f"https://{clean_host}",
+            "title": _scrub_public_ips(f"GreyNoise Classified Hosting IP as Malicious ({gn.get('name') or 'Unknown'})"),
+            "description": _scrub_public_ips(f"GreyNoise observed scanning/malicious activity for hosting IP (last_seen={gn.get('last_seen', 'N/A')}). {gn.get('message', '')}".strip()),
+            "url": safe_intel_url,
             "cvss_score": 5.5,
         })
 

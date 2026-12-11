@@ -5,6 +5,7 @@ All services used are FREE. Keys are optional enhancements.
 
 import json
 import os
+import stat
 
 CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config.json")
 
@@ -48,26 +49,148 @@ _ENV_KEY_MAP = {
 }
 
 
+def _clamp_int(val, default: int, lo: int, hi: int) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        n = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _clamp_float(val, default: float, lo: float, hi: float) -> float:
+    import math
+
+    if isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(f) or f <= 0:
+        return default
+    return max(lo, min(hi, f))
+
+
+_MAX_CONFIG_BYTES = 1024 * 1024
+
+
+def _is_symlink_or_reparse(path: str) -> bool:
+    if not isinstance(path, (str, os.PathLike)):
+        return True
+    try:
+        s = os.fspath(path)
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(s, str) or not s.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return True
+    try:
+        if os.path.islink(s):
+            return True
+        st = os.lstat(s)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(getattr(st, "st_mode", 0)):
+        return True
+    if not (getattr(st, "st_file_attributes", 0) & 0x400):
+        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    return tag in (0, 0xA0000003, 0xA000000C)
+
+
+def _has_symlink_or_reparse_ancestor(path: str) -> bool:
+    if not isinstance(path, (str, os.PathLike)):
+        return True
+    s = os.fspath(path)
+    if not s.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return True
+    try:
+        cur = os.path.abspath(s)
+    except (OSError, ValueError):
+        return True
+    while True:
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        if _is_symlink_or_reparse(cur):
+            return True
+        cur = parent
+    return False
+
+
+def _normalize_config(cfg: dict) -> dict:
+    out = dict(DEFAULTS)
+    if isinstance(cfg, dict):
+        out.update(cfg)
+    out["threads"] = _clamp_int(out.get("threads"), DEFAULTS["threads"], 1, 64)
+    out["timeout"] = _clamp_float(out.get("timeout"), float(DEFAULTS["timeout"]), 0.5, 120.0)
+    out["font_size"] = _clamp_int(out.get("font_size"), DEFAULTS["font_size"], 8, 36)
+    return out
+
+
 def load_config() -> dict:
     cfg = DEFAULTS.copy()
-    if os.path.exists(CONFIG_FILE):
+    if (
+        os.path.exists(CONFIG_FILE)
+        and not _is_symlink_or_reparse(CONFIG_FILE)
+        and not _has_symlink_or_reparse_ancestor(CONFIG_FILE)
+    ):
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                saved = json.load(f)
-            if isinstance(saved, dict):
-                cfg.update(saved)
-        except (json.JSONDecodeError, OSError):
+            st_pre = os.lstat(CONFIG_FILE)
+            st_mode = getattr(st_pre, "st_mode", None)
+            if (st_mode is None or stat.S_ISREG(st_mode)) and st_pre.st_size <= _MAX_CONFIG_BYTES:
+                with open(CONFIG_FILE, "rb") as f:
+                    st_fd = os.fstat(f.fileno())
+                    pre_ino = getattr(st_pre, "st_ino", 0)
+                    fd_ino = getattr(st_fd, "st_ino", 0)
+                    pre_dev = getattr(st_pre, "st_dev", 0)
+                    fd_dev = getattr(st_fd, "st_dev", 0)
+                    same_inode = not (pre_ino and fd_ino and (pre_ino != fd_ino or pre_dev != fd_dev))
+                    if stat.S_ISREG(st_fd.st_mode) and same_inode and getattr(st_fd, "st_size", 0) <= _MAX_CONFIG_BYTES:
+                        raw_bytes = f.read(_MAX_CONFIG_BYTES + 1)
+                        if len(raw_bytes) <= _MAX_CONFIG_BYTES:
+                            saved = json.loads(raw_bytes.decode("utf-8"))
+                            if isinstance(saved, dict):
+                                cfg.update(saved)
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             cfg = DEFAULTS.copy()
     for key, env_var in _ENV_KEY_MAP.items():
         env_val = os.environ.get(env_var)
         if env_val:
             cfg[key] = env_val
-    return cfg
+    return _normalize_config(cfg)
 
 
 def save_config(cfg: dict):
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
+    import tempfile
+
+    if _is_symlink_or_reparse(CONFIG_FILE) or _has_symlink_or_reparse_ancestor(CONFIG_FILE):
+        raise ValueError("Refusing to overwrite symlink or reparse config file")
+    parent = os.path.dirname(os.path.abspath(CONFIG_FILE)) or "."
+    if _is_symlink_or_reparse(parent):
+        raise ValueError("Refusing to write config inside symlink or reparse directory")
+    os.makedirs(parent, exist_ok=True)
+    if _is_symlink_or_reparse(CONFIG_FILE) or _has_symlink_or_reparse_ancestor(CONFIG_FILE):
+        raise ValueError("Refusing to write config inside symlink or reparse directory")
+    normalized = _normalize_config(cfg if isinstance(cfg, dict) else {})
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".cfg_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(normalized, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        if _is_symlink_or_reparse(CONFIG_FILE) or _has_symlink_or_reparse_ancestor(CONFIG_FILE):
+            raise ValueError("Refusing to overwrite symlink or reparse config file")
+        os.replace(tmp_path, CONFIG_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 # Global config instance

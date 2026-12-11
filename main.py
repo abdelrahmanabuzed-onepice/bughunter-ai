@@ -57,7 +57,7 @@ def run_xss_cli(args):
     targets = [t.strip() for t in re.split(r"[,\s]+", args.xss or "") if t.strip()]
     if args.xss_file:
         try:
-            with open(args.xss_file, "r", encoding="utf-8") as f:
+            with open(args.xss_file, "r", encoding="utf-8-sig") as f:
                 for line in f:
                     line = line.strip()
                     if line and not line.startswith("#"):
@@ -102,7 +102,7 @@ def run_xss_cli(args):
             "auto_exploit": not args.xss_no_exploit,
             "proof_url": proof_url,
             "timeout": 10,
-            "verify_ssl": False,
+            "verify_ssl": bool(app_config.get("verify_ssl", True)),
         },
         on_log=_log,
         on_finding=_finding,

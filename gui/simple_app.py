@@ -739,14 +739,16 @@ class BugHunterSimple(ctk.CTk):
         )
         if not path:
             return
+        from modules.reporter import read_safe_text_file
+
         try:
-            with open(path, "r", encoding="utf-8") as fh:
-                items = [
-                    ln.strip()
-                    for ln in fh
-                    if ln.strip() and not ln.strip().startswith("#")
-                ]
-        except OSError as exc:
+            raw_list = read_safe_text_file(path, max_bytes=2 * 1024 * 1024, encoding="utf-8", label="targets list")
+            items = [
+                ln.strip()
+                for ln in raw_list.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+        except (OSError, ValueError) as exc:
             self.log(f"Could not read targets list: {exc}", "warning")
             return
         if not items:
@@ -845,7 +847,7 @@ class BugHunterSimple(ctk.CTk):
                         "auto_exploit": auto_exploit,
                         "proof_url": proof_url,
                         "timeout": 10,
-                        "verify_ssl": False,
+                        "verify_ssl": bool(config.get("verify_ssl", True)),
                     },
                     on_log=lambda m, lvl="info": self._on_log(m, lvl),
                     on_finding=self._on_finding,
@@ -1346,9 +1348,14 @@ class BugHunterSimple(ctk.CTk):
             candidate = os.path.join(self.current_report["dir"], "doctor_summary.txt")
             if os.path.isfile(candidate):
                 brief_path = candidate
+        from modules.reporter import read_safe_text_file
+
         if brief_path and os.path.isfile(brief_path):
-            with open(brief_path, "r", encoding="utf-8") as f:
-                text = f.read()
+            try:
+                text = read_safe_text_file(brief_path, max_bytes=2 * 1024 * 1024, encoding="utf-8", label="doctor brief")
+            except (OSError, ValueError) as exc:
+                self.log(f"Could not read doctor brief: {exc}", "warning")
+                return
             self.clipboard_clear()
             self.clipboard_append(text)
             self.update_idletasks()

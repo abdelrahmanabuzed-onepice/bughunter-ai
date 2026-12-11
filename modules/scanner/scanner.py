@@ -94,7 +94,7 @@ _DOM_SOURCE_RE = re.compile(
     r"\b(?:location\.(?:search|hash|href)|document\.(?:URL|documentURI|referrer)|window\.name)\b"
 )
 _DOM_SINK_RE = re.compile(
-    r"\.(?:innerHTML|outerHTML)\s*=|\bdocument\.(?:write|writeln)\s*\(|\b(?:eval|Function)\s*\("
+    r"\.(?:innerHTML|outerHTML)\s*=|\.(?:insertAdjacentHTML|createContextualFragment)\s*\(|\bdocument\.(?:write|writeln)\s*\(|\b(?:eval|Function)\s*\("
 )
 
 
@@ -130,13 +130,15 @@ def _emit(finding: dict, findings: list[dict], callback) -> None:
 def _classify_exposed_path(path: str, full_url: str, status: int, body: str) -> dict | None:
     norm_path = path.lstrip("/").lower()
     lower_body = (body or "").lower()
+    full_url = _scrub_public_ips(full_url)
+    safe_url = full_url
 
     if status == 200:
         if norm_path.endswith(".git/head") and "ref:" in lower_body:
             return {
                 "type": "Sensitive File Exposure",
                 "severity": "HIGH",
-                "url": full_url,
+                "url": safe_url,
                 "parameter": "",
                 "payload": path,
                 "evidence": "Exposed Git repository HEAD reference (`ref:` found).",
@@ -242,7 +244,7 @@ def dir_fuzz(
             if status in (200, 201, 301, 302, 403):
                 finding = _classify_exposed_path(rel, url, status, resp.text or "")
                 result = {
-                    "url": url,
+                    "url": _scrub_public_ips(url),
                     "status": status,
                     "size": len(resp.content or b""),
                     "interesting": bool(finding) or status == 200 or (status == 403 and "admin" in rel.lower()),
@@ -280,10 +282,10 @@ def audit_http_methods(base_url: str, callback=None) -> list[dict]:
                 {
                     "type": "Insecure HTTP Method (TRACE)",
                     "severity": "MEDIUM",
-                    "url": norm_base,
+                    "url": _scrub_public_ips(norm_base),
                     "parameter": "",
                     "payload": ", ".join(insecure),
-                    "evidence": f"HTTP OPTIONS Allow header advertises {', '.join(insecure)}: {allow_hdr}",
+                    "evidence": f"HTTP OPTIONS Allow header advertises {', '.join(insecure)}: {_scrub_public_ips(allow_hdr)}",
                     "cvss": 5.3,
                 },
                 findings,
@@ -308,7 +310,7 @@ def audit_http_methods(base_url: str, callback=None) -> list[dict]:
                     {
                         "type": "Insecure HTTP Method (TRACE)",
                         "severity": "MEDIUM",
-                        "url": norm_base,
+                        "url": _scrub_public_ips(norm_base),
                         "parameter": "",
                         "payload": "TRACE",
                         "evidence": "Server responded HTTP 200 to TRACE request and echoed request metadata.",
@@ -340,6 +342,7 @@ def _format_probe_url(url: str, params: dict) -> str:
 
 
 _LOCAL_IPV4_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
@@ -351,41 +354,57 @@ _LOCAL_IPV6_NETS = (
     ipaddress.ip_network("fe80::/10"),
     ipaddress.ip_network("fc00::/7"),
 )
-_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
-_IPV6_RE = re.compile(
-    r"(?<![A-Za-z0-9:.])"
+_IPV4_RE = re.compile(r"(?<!\d)(?<!\d\.)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\d|\.\d)")
+_IPV6_CORE = (
     r"(?:(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{0,4}|"
     r"(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|"
     r"::(?:ffff:(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)|"
-    r"(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}|1))"
-    r"(?![A-Za-z0-9:.])"
+    r"(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}|1))(?:%[A-Za-z0-9_.-]+)?"
 )
+_BRACKETED_IPV6_RE = re.compile(rf"\[({_IPV6_CORE})\]")
+_IPV6_RE = re.compile(rf"(?<![A-Za-z0-9:.])({_IPV6_CORE})(?![A-Za-z0-9:.])")
 _URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}://)([^/\s@?#]+@)")
+_NONNUMERIC_PORT_USERINFO_RE = re.compile(
+    r"(nonnumeric port:\s*'?)((?!\[REDACTED\b)[^/'\"@\s]+@)",
+    re.IGNORECASE,
+)
 _AUTH_HEADER_RE = re.compile(
     r"(?i)("
-    r"\b(?:proxy-)?authorization[\"']?\s*:\s*[\"']?(?:(?:bearer|basic|token)\s+)?"
-    r"|\b(?:x-goog-api-key|x-api-key|api-key)[\"']?\s*:\s*[\"']?"
-    r"|\bbearer\s+"
-    r"|\b(?:basic|token)\s+(?=(?-i:[A-Za-z0-9._\-~+/=]*(?:[\d_\-~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
-    r")(?!\[REDACTED\b|(?:bearer|basic|token)\s+\[REDACTED\b)([^\s,;'\"]+)"
+    r"\b(?:proxy-)?authorization[\"']?\s*:\s*[\"']?(?:(?:bearer|basic|token|apikey|api-key)\s+)?"
+    r"|\b(?:x-goog-api-key|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|api-key)[\"']?\s*:\s*[\"']?"
+    r"|(?<!-)\bbearer\s+"
+    r"|(?<=-)\bbearer\s+(?=(?-i:[A-Za-z0-9._~+/=]*(?:[\d_~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
+    r"|(?<!-)\b(?:basic|token|apikey|api-key)\s+(?=(?-i:[A-Za-z0-9._\-~+/=]*(?:[\d_~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
+    r")(?!\[REDACTED\b|(?:bearer|basic|token|apikey|api-key)\s+\[REDACTED\b)([^\s&,;'\}\]\")]+)"
+)
+_KV_SECRET_NAMES = (
+    r"(?:x-api-key|x-goog-api-key|x-auth-token|x[-_]csrf[-_]token|x[-_]xsrf[-_]token|"
+    r"xsrf[-_]?token|csrftoken|apikey|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|session[_-]?token|id[_-]?token|csrf[_-]?token|client[_-]?secret|"
+    r"private[_-]?key|token|secret(?:[_-]?key)?|proxy[_-]?pass(?:word)?|"
+    r"smtp[_-]?pass(?:word)?|db[_-]?password|password|passwd|pwd|auth)"
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)((?:--|\b)(?:x-api-key|x-goog-api-key|apikey|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret(?:_key)?|password|passwd|pwd|auth)[\"']?\s*[:=]\s*[\"']?)"
-    r"(?!\[REDACTED\b)([^\s,;'\"]+)"
+    r"(?i)((?:^|(?<=[\s(\[{,;\"'=]))--?" + _KV_SECRET_NAMES
+    + r"(?:[\"']?\s*[:=]\s*[\"']?|\s+(?![\"']?\[REDACTED\b))"
+    r"|(?<![A-Za-z0-9_-])" + _KV_SECRET_NAMES + r"[\"']?\s*[:=]\s*[\"']?"
+    r"|(?<=-)(?<!\bnon-)\b" + _KV_SECRET_NAMES
+    + r"[\"']?\s*[:=]\s*[\"']?(?=(?-i:[^\s\"'&,;\}\])]*(?:[\d_~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,})))"
+    r"(?!\[REDACTED\b|(?:bearer|basic|token|apikey|api-key)\s+\[REDACTED\b)([^\s&,;'\}\]\")]+)"
 )
 _TOKEN_RE = re.compile(
-    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{12,}|"
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|"
     r"pplx-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|"
-    r"AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9._-]{16,}|hf_[A-Za-z0-9_-]{12,}|"
+    r"AQ\.[A-Za-z0-9_-]{12,}|SG\.(?:[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})|hf_[A-Za-z0-9_-]{12,}|"
     r"gh[pousr]_[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
     r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16})\b"
 )
 _WIN_USER_PATH_RE = re.compile(
-    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/:*?\"<>|\r\n]+)",
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|<USER>|\[REDACTED-USER\])(?:[\\/;>\"'\]\}\),\s]|$))([^\\/:*?\"<>|\r\n';\]\}\),]+)",
     re.IGNORECASE,
 )
 _LINUX_HOME_PATH_RE = re.compile(
-    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|;|>|\]|\}|,|[\"')\s]|$))([^/\r\n\s\"';\]\}\),]+)"
 )
 
 
@@ -399,12 +418,17 @@ def _is_local_ip_addr(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     return any(addr in net for net in _LOCAL_IPV4_NETS)
 
 
-def _scrub_public_ips(text: str) -> str:
-    """Redact URL credentials, auth/KV tokens, Windows/Linux user paths, and public IPv4/IPv6."""
+def _scrub_public_ips(text: object) -> str:
+    """Redact URL/nonnumeric-port credentials, auth/KV tokens, Windows/Linux user paths, and public IPv4/IPv6."""
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
     if not text:
         return text
 
-    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    cleaned = _NONNUMERIC_PORT_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", cleaned)
     cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _SECRET_KV_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _TOKEN_RE.sub("[REDACTED]", cleaned)
@@ -412,12 +436,12 @@ def _scrub_public_ips(text: str) -> str:
     cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
 
     def _repl_v6(match: re.Match) -> str:
-        raw = match.group(0)
+        raw = match.group(1)
         try:
-            addr = ipaddress.IPv6Address(raw.strip("[]").split("%", 1)[0])
+            addr = ipaddress.IPv6Address(raw.split("%", 1)[0])
         except ValueError:
-            return raw
-        return raw if _is_local_ip_addr(addr) else "[REDACTED-IP]"
+            return match.group(0)
+        return match.group(0) if _is_local_ip_addr(addr) else "[REDACTED-IP]"
 
     def _repl_v4(match: re.Match) -> str:
         raw = match.group(0)
@@ -427,6 +451,7 @@ def _scrub_public_ips(text: str) -> str:
             return raw
         return raw if _is_local_ip_addr(addr) else "[REDACTED-IP]"
 
+    cleaned = _BRACKETED_IPV6_RE.sub(_repl_v6, cleaned)
     cleaned = _IPV6_RE.sub(_repl_v6, cleaned)
     return _IPV4_RE.sub(_repl_v4, cleaned)
 
@@ -509,7 +534,7 @@ def audit_error_disclosure(url: str, params: dict, callback=None) -> list[dict]:
                             {
                                 "type": "Verbose Error / Stack Trace Disclosure",
                                 "severity": "MEDIUM",
-                                "url": _format_probe_url(url, test_params),
+                                "url": _scrub_public_ips(_format_probe_url(url, test_params)),
                                 "parameter": param,
                                 "payload": boundary,
                                 "evidence": f"Verbose error pattern disclosed: '{pattern}' ({diff_summary})",
@@ -593,7 +618,7 @@ def audit_input_reflection(url: str, params: dict, callback=None) -> list[dict]:
                     {
                         "type": "Unencoded Input Reflection",
                         "severity": sev,
-                        "url": _format_probe_url(url, test_params),
+                        "url": _scrub_public_ips(_format_probe_url(url, test_params)),
                         "parameter": param,
                         "payload": AUDIT_REFLECTION_MARKER,
                         "context": ctx,
@@ -674,6 +699,7 @@ def audit_security_rules(
 ) -> list[dict]:
     """Evaluate baseline HTTP response headers and body against defensive security rules."""
     findings: list[dict] = []
+    safe_url = _scrub_public_ips(url)
     hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
     text = body or ""
     lower_body = text.lower()
@@ -685,7 +711,7 @@ def audit_security_rules(
             {
                 "type": "Directory Listing Enabled",
                 "severity": "MEDIUM",
-                "url": url,
+                "url": safe_url,
                 "parameter": "",
                 "payload": "",
                 "evidence": "Response body exposes an automatic directory index listing.",
@@ -704,7 +730,7 @@ def audit_security_rules(
                 {
                     "type": "Verbose Error / Stack Trace Disclosure",
                     "severity": "MEDIUM",
-                    "url": url,
+                    "url": safe_url,
                     "parameter": "",
                     "payload": "",
                     "evidence": f"Baseline response contains error disclosure pattern: '{pattern}'",
@@ -726,12 +752,12 @@ def audit_security_rules(
                 {
                     "type": "Missing Cache-Control on Sensitive Endpoint",
                     "severity": "LOW",
-                    "url": url,
+                    "url": safe_url,
                     "parameter": "",
                     "payload": "",
-                    "evidence": f"Sensitive endpoint lacks `Cache-Control: no-store` (got: `{hdrs.get('cache-control', 'absent')}`).",
+                    "evidence": f"Sensitive endpoint lacks `Cache-Control: no-store` (got: `{_scrub_public_ips(hdrs.get('cache-control', 'absent'))}`).",
                     "verification_status": "Passive Observation (Header Verified)",
-                    "evidence_snippet": f"Cache-Control: {hdrs.get('cache-control', '<absent>')}",
+                    "evidence_snippet": f"Cache-Control: {_scrub_public_ips(hdrs.get('cache-control', '<absent>'))}",
                     "cvss": 3.1,
                 },
                 findings,
@@ -753,16 +779,17 @@ def audit_security_rules(
                 outdated_match = banner
 
         if outdated_match:
+            safe_banner = _scrub_public_ips(outdated_match)
             _emit(
                 {
                     "type": "Outdated Server Software Header",
                     "severity": "LOW",
-                    "url": url,
+                    "url": safe_url,
                     "parameter": "",
                     "payload": "",
-                    "evidence": f"Header advertises legacy/EOL software version: `{outdated_match}`",
+                    "evidence": f"Header advertises legacy/EOL software version: `{safe_banner}`",
                     "verification_status": "Passive Observation (Header Verified)",
-                    "evidence_snippet": f"Observed headers: {outdated_match}",
+                    "evidence_snippet": f"Observed headers: {safe_banner}",
                     "cvss": 4.3,
                 },
                 findings,
@@ -777,6 +804,7 @@ def audit_security_rules(
 def audit_dom_sinks(url: str, body: str, callback=None) -> list[dict]:
     """Passively detect co-occurring untrusted DOM sources and unsafe sinks in inline scripts."""
     findings: list[dict] = []
+    safe_url = _scrub_public_ips(url)
     for match in _SCRIPT_BLOCK_RE.finditer(body or ""):
         script_code = match.group(1) or ""
         src = _DOM_SOURCE_RE.search(script_code)
@@ -785,7 +813,7 @@ def audit_dom_sinks(url: str, body: str, callback=None) -> list[dict]:
             finding = {
                 "type": "Potential DOM Source-to-Sink Pattern",
                 "severity": "MEDIUM",
-                "url": url,
+                "url": safe_url,
                 "parameter": "",
                 "payload": "",
                 "evidence": (

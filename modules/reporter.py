@@ -12,6 +12,7 @@ import inspect
 import json
 import os
 import re
+import stat
 from datetime import datetime
 from urllib.parse import urlsplit
 
@@ -91,6 +92,22 @@ def _scrub_report_text(text: object) -> str:
         return _scrub_public_ips(raw)
     except Exception:
         return raw
+
+
+def _scrub_report_obj(obj: object) -> object:
+    """Recursively scrub strings in dicts, lists, and tuples before JSON serialization."""
+    if isinstance(obj, str):
+        return _scrub_report_text(obj)
+    if isinstance(obj, list):
+        return [_scrub_report_obj(item) for item in obj]
+    if isinstance(obj, tuple):
+        return [_scrub_report_obj(item) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            _scrub_report_text(k) if isinstance(k, str) else k: _scrub_report_obj(v)
+            for k, v in obj.items()
+        }
+    return obj
 
 
 def _md_cell(text: object) -> str:
@@ -510,45 +527,55 @@ def generate_markdown(
 # ── HackerOne Format ───────────────────────────────────────────────────────────
 
 def _split_target_url(raw_url: str) -> tuple[str, str]:
-    """Parse a URL or host/path string into (netloc, path_and_query), safely handling [REDACTED-IP] tokens."""
+    """Parse a URL or host/path string into (netloc, path_and_query), safely handling [REDACTED*] tokens."""
     s = str(raw_url or "").strip()
     if not s:
         return "", "/"
-    placeholder = "redacted-ip.invalid"
-    had_redacted = "[REDACTED-IP]" in s
-    parse_in = s.replace("[REDACTED-IP]", placeholder) if had_redacted else s
-    if parse_in.startswith("//"):
-        parsed = urlsplit(f"https:{parse_in}")
-    elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", parse_in):
-        parsed = urlsplit(parse_in)
-    elif parse_in.startswith(("/", "?", "#")):
-        parsed = urlsplit(parse_in)
-    else:
-        parsed = urlsplit(f"https://{parse_in}")
-    path = parsed.path or "/"
-    if not path.startswith("/"):
-        path = f"/{path}"
-    path_and_query = path + (f"?{parsed.query}" if parsed.query else "")
-    netloc = parsed.netloc
-    if had_redacted:
-        netloc = netloc.replace(placeholder, "[REDACTED-IP]")
-        path_and_query = path_and_query.replace(placeholder, "[REDACTED-IP]")
-    return netloc, path_and_query
+    tokens: list[tuple[str, str]] = []
+
+    def _swap_tok(match: re.Match) -> str:
+        ph = f"redactedtok{len(tokens)}.invalid"
+        tokens.append((ph, match.group(0)))
+        return ph
+
+    parse_in = re.sub(r"\[REDACTED(?:-[A-Z0-9]+)?\]", _swap_tok, s)
+    try:
+        if parse_in.startswith("//"):
+            parsed = urlsplit(f"https:{parse_in}")
+        elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", parse_in):
+            parsed = urlsplit(parse_in)
+        elif parse_in.startswith(("/", "?", "#")):
+            parsed = urlsplit(parse_in)
+        else:
+            parsed = urlsplit(f"https://{parse_in}")
+        path = parsed.path or "/"
+        if not path.startswith("/"):
+            path = f"/{path}"
+        path_and_query = path + (f"?{parsed.query}" if parsed.query else "")
+        netloc = parsed.netloc.rsplit("@", 1)[-1]
+    except ValueError:
+        return _scrub_report_text(s), "/"
+
+    for ph, orig in tokens:
+        netloc = netloc.replace(ph, orig)
+        path_and_query = path_and_query.replace(ph, orig)
+    return _scrub_report_text(netloc), _scrub_report_text(path_and_query)
 
 
 def generate_hackerone(finding: dict, target: str) -> str:
     """Generate a single HackerOne-style report for one finding."""
     cvss = finding.get("cvss_score", finding.get("cvss", "N/A"))
-    vuln_type = _finding_type(finding) or "Vulnerability"
-    title = _finding_title(finding)
-    url = str(finding.get("url") or "").strip() or str(target or "").strip()
-    param = finding.get("parameter") or "N/A"
-    payload = finding.get("payload") or "N/A"
-    evidence = finding.get("evidence") or finding.get("description") or ""
+    vuln_type = _scrub_report_text(_finding_type(finding) or "Vulnerability")
+    title = _scrub_report_text(_finding_title(finding))
+    safe_target = _scrub_report_text(target)
+    url = _scrub_report_text(str(finding.get("url") or "").strip()) or safe_target
+    param = _scrub_report_text(finding.get("parameter") or "N/A")
+    payload = _md_fence(finding.get("payload") or "N/A")
+    evidence = _md_fence(finding.get("evidence") or finding.get("description") or "")
 
     host, path_and_query = _split_target_url(url)
-    if not host and target:
-        host, _ = _split_target_url(target)
+    if not host and safe_target:
+        host, _ = _split_target_url(safe_target)
 
     return f"""# {title}
 
@@ -771,7 +798,7 @@ def generate_json_report(
         report["email_posture"] = posture_report.get("email_posture", {})
         report["well_known"] = posture_report.get("well_known", {})
         report["html_assets"] = posture_report.get("html_assets", {})
-    return report
+    return _scrub_report_obj(report)
 
 
 # ── Full HTML Report ───────────────────────────────────────────────────────────
@@ -1224,6 +1251,135 @@ def generate_html(
 
 # ── Export Functions ───────────────────────────────────────────────────────────
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _is_symlink_or_reparse(path: str) -> bool:
+    if not isinstance(path, (str, os.PathLike)):
+        return True
+    try:
+        s = os.fspath(path)
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(s, str) or not s.strip() or _has_control_chars(s):
+        return True
+    try:
+        if os.path.islink(s):
+            return True
+        st = os.lstat(s)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(getattr(st, "st_mode", 0)):
+        return True
+    if not (getattr(st, "st_file_attributes", 0) & 0x400):
+        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    return tag in (0, 0xA0000003, 0xA000000C)
+
+
+def _has_symlink_or_reparse_ancestor(path: str) -> bool:
+    if not isinstance(path, (str, os.PathLike)):
+        return True
+    s = os.fspath(path)
+    if not s.strip() or _has_control_chars(s):
+        return True
+    try:
+        cur = os.path.abspath(s)
+    except (OSError, ValueError):
+        return True
+    while True:
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        if _is_symlink_or_reparse(cur):
+            return True
+        cur = parent
+    return False
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+    import tempfile
+
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError("Invalid output path")
+    raw_path = os.fspath(path)
+    if not raw_path.strip() or _has_control_chars(raw_path):
+        raise ValueError("Invalid output path (empty or contains control characters)")
+    if _is_symlink_or_reparse(raw_path) or _has_symlink_or_reparse_ancestor(raw_path):
+        raise ValueError(f"Refusing to overwrite or traverse symlink/reparse path: {_scrub_report_text(raw_path)}")
+    parent = os.path.dirname(os.path.abspath(raw_path)) or "."
+    if _is_symlink_or_reparse(parent):
+        raise ValueError(f"Refusing to write inside symlink or reparse directory: {_scrub_report_text(parent)}")
+    os.makedirs(parent, exist_ok=True)
+    if _has_symlink_or_reparse_ancestor(raw_path) or _is_symlink_or_reparse(parent):
+        raise ValueError(f"Refusing to write inside symlink or reparse directory: {_scrub_report_text(parent)}")
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".rep_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        if _is_symlink_or_reparse(raw_path) or _has_symlink_or_reparse_ancestor(raw_path):
+            raise ValueError(f"Refusing to overwrite or traverse symlink/reparse path: {_scrub_report_text(raw_path)}")
+        os.replace(tmp_path, raw_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def read_safe_text_file(
+    path: str,
+    *,
+    max_bytes: int = 2 * 1024 * 1024,
+    encoding: str = "utf-8",
+    label: str = "file",
+) -> str:
+    """Safely read a regular local text file enforcing symlink/reparse, S_ISREG, and bounded byte limits."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError(f"Invalid {label} path")
+    raw = os.fspath(path)
+    if not raw.strip() or _has_control_chars(raw):
+        raise ValueError(f"Invalid {label} path (empty or contains control characters)")
+    if _is_symlink_or_reparse(raw) or _has_symlink_or_reparse_ancestor(raw):
+        raise ValueError(f"Refusing to read symlink/reparse {label}: {_scrub_report_text(raw)}")
+    st_pre = os.lstat(raw)
+    st_pre_mode = getattr(st_pre, "st_mode", None)
+    if st_pre_mode is not None and not stat.S_ISREG(st_pre_mode):
+        raise ValueError(f"{label} is not a regular file: {_scrub_report_text(raw)}")
+    if st_pre.st_size > max_bytes:
+        raise ValueError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+    if _is_symlink_or_reparse(raw) or _has_symlink_or_reparse_ancestor(raw):
+        raise ValueError(f"Refusing to read symlink/reparse {label}: {_scrub_report_text(raw)}")
+    with open(raw, "rb") as fh:
+        st_fd = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise ValueError(f"{label} is not a regular file: {_scrub_report_text(raw)}")
+        pre_ino = getattr(st_pre, "st_ino", 0)
+        fd_ino = getattr(st_fd, "st_ino", 0)
+        pre_dev = getattr(st_pre, "st_dev", 0)
+        fd_dev = getattr(st_fd, "st_dev", 0)
+        if pre_ino and fd_ino and (pre_ino != fd_ino or pre_dev != fd_dev):
+            raise ValueError(f"{label} modified concurrently during open: {_scrub_report_text(raw)}")
+        fd_size = getattr(st_fd, "st_size", 0)
+        if isinstance(fd_size, int) and not isinstance(fd_size, bool) and fd_size > max_bytes:
+            raise ValueError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+    try:
+        return data.decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} is not valid {encoding}") from exc
+
+
 def export_report(
     findings: list[dict],
     target: str,
@@ -1233,37 +1389,50 @@ def export_report(
     security_headers: dict | None = None,
     posture_report: dict | None = None,
 ) -> dict:
+    if _is_symlink_or_reparse(output_dir) or _has_symlink_or_reparse_ancestor(output_dir):
+        raise ValueError(f"Refusing to export report into symlink or reparse directory: {_scrub_report_text(output_dir)}")
     os.makedirs(output_dir, exist_ok=True)
-    raw_slug = re.sub(r"^https?://", "", target or "", flags=re.IGNORECASE)
+    if _is_symlink_or_reparse(output_dir) or _has_symlink_or_reparse_ancestor(output_dir):
+        raise ValueError(f"Refusing to export report into symlink or reparse directory: {_scrub_report_text(output_dir)}")
+    safe_target = _scrub_report_text(target or "")
+    raw_slug = re.sub(r"^https?://", "", safe_target, flags=re.IGNORECASE)
     slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_slug).strip("_") or "target"
     ts = datetime.now().strftime("%Y%m%d_%H%M")
 
     paths = {}
 
-    # Always generate HTML + Markdown + JSON
+    # Always generate HTML + Markdown + JSON + SARIF
     md_path   = os.path.join(output_dir, f"report_{slug}_{ts}.md")
     html_path = os.path.join(output_dir, f"report_{slug}_{ts}.html")
     json_path = os.path.join(output_dir, f"report_{slug}_{ts}.json")
     sarif_path = os.path.join(output_dir, f"report_{slug}_{ts}.sarif")
 
-    with open(md_path, "w", encoding="utf-8") as f:
-        f.write(generate_markdown(findings, target, session_notes, security_headers=security_headers, posture_report=posture_report))
-    with open(html_path, "w", encoding="utf-8") as f:
-        f.write(generate_html(findings, target, session_notes, security_headers=security_headers, posture_report=posture_report))
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(
+    _atomic_write_text(
+        md_path,
+        generate_markdown(findings, target, session_notes, security_headers=security_headers, posture_report=posture_report),
+    )
+    _atomic_write_text(
+        html_path,
+        generate_html(findings, target, session_notes, security_headers=security_headers, posture_report=posture_report),
+    )
+    _atomic_write_text(
+        json_path,
+        json.dumps(
             generate_json_report(findings, target, session_notes, security_headers=security_headers, posture_report=posture_report),
-            f,
             indent=2,
+            ensure_ascii=False,
             default=str,
-        )
-    with open(sarif_path, "w", encoding="utf-8") as f:
-        json.dump(
+        ),
+    )
+    _atomic_write_text(
+        sarif_path,
+        json.dumps(
             generate_sarif_report(findings, target),
-            f,
             indent=2,
+            ensure_ascii=False,
             default=str,
-        )
+        ),
+    )
 
     paths["markdown"] = md_path
     paths["html"] = html_path
@@ -1277,11 +1446,14 @@ def export_report(
                               ("bugcrowd", generate_bugcrowd),
                               ("intigriti", generate_intigriti)]:
         platform_dir = os.path.join(output_dir, platform)
+        if _is_symlink_or_reparse(platform_dir) or _has_symlink_or_reparse_ancestor(platform_dir):
+            raise ValueError(f"Refusing to export into symlink or reparse directory: {_scrub_report_text(platform_dir)}")
         os.makedirs(platform_dir, exist_ok=True)
+        if _is_symlink_or_reparse(platform_dir) or _has_symlink_or_reparse_ancestor(platform_dir):
+            raise ValueError(f"Refusing to export into symlink or reparse directory: {_scrub_report_text(platform_dir)}")
         for i, f in enumerate(top_findings, 1):
             p_path = os.path.join(platform_dir, f"finding_{i:02d}_{str(f.get('severity','')).lower()}.md")
-            with open(p_path, "w", encoding="utf-8") as file:
-                file.write(gen_fn(f, target))
+            _atomic_write_text(p_path, gen_fn(f, target))
         paths[platform] = platform_dir
 
     return paths
@@ -1556,12 +1728,13 @@ def generate_doctor_brief(
 ) -> str:
     """Generate a concise, copy-ready executive brief (Arabic + English) for academic/doctor submission."""
     clean = deduplicate_findings(sort_findings(findings))
+    safe_target = _scrub_report_text(target)
     counts = {s: sum(1 for f in clean if f.get("severity") == s) for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")}
     grade = (defensive_grade or {}).get("grade", "N/A")
     score = (defensive_grade or {}).get("score", "N/A")
     top = [f for f in clean if f.get("severity") in ("CRITICAL", "HIGH", "MEDIUM")][:5]
     lines = [
-        f"BugHunter AI v2.0 — Executive Brief ({target})",
+        f"BugHunter AI v2.0 — Executive Brief ({safe_target})",
         f"Security Grade: {grade} ({score}/100)",
         f"Findings: {len(clean)} total | CRITICAL={counts['CRITICAL']} HIGH={counts['HIGH']} MEDIUM={counts['MEDIUM']} LOW={counts['LOW']} INFO={counts['INFO']}",
         "",
@@ -1569,13 +1742,14 @@ def generate_doctor_brief(
     ]
     if top:
         for idx, f in enumerate(top, 1):
-            lines.append(f"  {idx}. [{f.get('severity')}] {f.get('title', f.get('vuln_type'))} ({_get_owasp_cwe(f.get('vuln_type', ''), f.get('title', ''))})")
+            safe_ftitle = _scrub_report_text(f.get("title", f.get("vuln_type")))
+            lines.append(f"  {idx}. [{f.get('severity')}] {safe_ftitle} ({_get_owasp_cwe(f.get('vuln_type', ''), f.get('title', ''))})")
     else:
         lines.append("  - No Critical, High, or Medium findings detected.")
     lines += [
         "",
         "ملخص سريع للعرض على الدكتور:",
-        f"- الهدف: {target} | التقييم الدفاعي: {grade} ({score}/100)",
+        f"- الهدف: {safe_target} | التقييم الدفاعي: {grade} ({score}/100)",
         f"- إجمالي الملاحظات: {len(clean)} (حرج: {counts['CRITICAL']} | عالي: {counts['HIGH']} | متوسط: {counts['MEDIUM']})",
     ]
     return "\n".join(lines) + "\n"
@@ -1617,8 +1791,8 @@ def generate_sarif_report(
             }
 
         uri = _scrub_report_text(str(f.get("url") or target or "target").strip())
-        msg_title = _scrub_report_text(str(f.get("title") or vtype))
-        desc = _scrub_report_text(str(f.get("description") or ""))
+        msg_title = re.sub(r"[\r\n]+", " ", _scrub_report_text(str(f.get("title") or vtype)))
+        desc = re.sub(r"[\r\n]+", " ", _scrub_report_text(str(f.get("description") or "")))
         message = f"{msg_title}: {desc}" if desc and desc != msg_title else msg_title
         results.append(
             {
@@ -1642,7 +1816,7 @@ def generate_sarif_report(
 
     run_props: dict = {"target": _scrub_report_text(target)}
     if isinstance(defensive_grade, dict):
-        run_props["defensive_grade"] = defensive_grade
+        run_props["defensive_grade"] = _scrub_report_obj(defensive_grade)
 
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",

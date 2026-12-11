@@ -66,11 +66,25 @@ def normalize_proof_url(raw: str) -> tuple[str, str]:
     the single-quoted payload strings.
     """
     url = (raw or "").strip()
+    low_url = url.lower()
+    if (
+        not url
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in url)
+        or "%0d" in low_url
+        or "%0a" in low_url
+        or "%00" in low_url
+        or any(ch in url for ch in ("'", '"', "\\", ";", "<", ">"))
+    ):
+        raise ValueError(f"unsafe characters in proof URL: {raw!r}")
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"invalid proof URL: {raw!r}")
-    if any(ch in url for ch in ("'", '"', "\\", "\n", "\r", "<", ">")):
-        raise ValueError(f"unsafe characters in proof URL: {raw!r}")
+    try:
+        port_val = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid port in proof URL: {raw!r}") from exc
+    if port_val is not None and not (1 <= port_val <= 65535):
+        raise ValueError(f"invalid port in proof URL: {raw!r}")
     return url, f"location='{url}'"
 
 
@@ -1136,9 +1150,15 @@ class XSSHunter:
 
     def __init__(self, targets: list[str], output_dir: str, cfg: dict | None = None,
                  on_log=None, on_finding=None, on_phase=None, stop_flag=None):
+        from modules.reporter import _has_symlink_or_reparse_ancestor, _is_symlink_or_reparse, _scrub_report_text
+
         self.targets = [t.strip() for t in targets if t.strip()]
         self.out_dir = output_dir
+        if _is_symlink_or_reparse(self.out_dir) or _has_symlink_or_reparse_ancestor(self.out_dir):
+            raise ValueError(f"Refusing to use symlink or reparse output directory: {_scrub_report_text(self.out_dir)}")
         os.makedirs(self.out_dir, exist_ok=True)
+        if _is_symlink_or_reparse(self.out_dir) or _has_symlink_or_reparse_ancestor(self.out_dir):
+            raise ValueError(f"Refusing to use symlink or reparse output directory: {_scrub_report_text(self.out_dir)}")
         self.cfg = {
             "delay": 0.2, "timeout": 10, "max_pages": 40, "max_depth": 3,
             "max_params": 60, "max_payloads_per_param": 6,
@@ -1182,10 +1202,13 @@ class XSSHunter:
             "proof_url": self.proof_url,
             "auto_exploit": bool(self.cfg.get("auto_exploit", True)),
         }
-        # write raw json
-        with open(os.path.join(self.out_dir, "xss_results.json"), "w",
-                  encoding="utf-8") as f:
-            json.dump(aggregate, f, indent=2, ensure_ascii=False)
+        from modules.reporter import _atomic_write_text, _scrub_report_obj
+
+        # write atomic scrubbed raw json
+        _atomic_write_text(
+            os.path.join(self.out_dir, "xss_results.json"),
+            json.dumps(_scrub_report_obj(aggregate), indent=2, ensure_ascii=False),
+        )
         return aggregate
 
     def _run_one(self, raw_target: str, add_finding, log_scan, new_session):
@@ -1275,12 +1298,10 @@ class XSSHunter:
                  {"findings": len(tf), "live_hosts": len(live),
                   "subdomains": len(subs), "crawled": len(crawled_urls)})
 
-        with open(os.path.join(self.out_dir, f"subdomains_{hostname}.txt"), "w",
-                  encoding="utf-8") as f:
-            f.write("\n".join(subs))
-        with open(os.path.join(self.out_dir, f"crawled_{hostname}.txt"), "w",
-                  encoding="utf-8") as f:
-            f.write("\n".join(dict.fromkeys(crawled_urls)))
+        from modules.reporter import _atomic_write_text
+
+        _atomic_write_text(os.path.join(self.out_dir, f"subdomains_{hostname}.txt"), "\n".join(subs))
+        _atomic_write_text(os.path.join(self.out_dir, f"crawled_{hostname}.txt"), "\n".join(dict.fromkeys(crawled_urls)))
 
         self.results.append({
             "target": raw_target, "hostname": hostname, "session_id": session_id,

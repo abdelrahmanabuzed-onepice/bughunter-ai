@@ -276,21 +276,30 @@ def generate_md(agg: dict) -> str:
 
 
 def generate_xss_report(output_dir: str, agg: dict) -> dict:
+    from modules.reporter import (
+        _atomic_write_text,
+        _has_symlink_or_reparse_ancestor,
+        _is_symlink_or_reparse,
+        _scrub_report_text,
+        read_safe_text_file,
+    )
+
+    if _is_symlink_or_reparse(output_dir) or _has_symlink_or_reparse_ancestor(output_dir):
+        raise ValueError(f"Refusing to write XSS report into symlink/reparse directory: {_scrub_report_text(output_dir)}")
     os.makedirs(output_dir, exist_ok=True)
+    if _is_symlink_or_reparse(output_dir) or _has_symlink_or_reparse_ancestor(output_dir):
+        raise ValueError(f"Refusing to write XSS report into symlink/reparse directory: {_scrub_report_text(output_dir)}")
     html_path = os.path.join(output_dir, "xss_report.html")
     md_path = os.path.join(output_dir, "xss_report.md")
-    with open(html_path, "w", encoding="utf-8") as f:
-        f.write(generate_html(agg))
-    with open(md_path, "w", encoding="utf-8") as f:
-        f.write(generate_md(agg))
+    _atomic_write_text(html_path, generate_html(agg))
+    _atomic_write_text(md_path, generate_md(agg))
     # refresh json with report paths
     json_path = os.path.join(output_dir, "xss_results.json")
     try:
-        with open(json_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        raw_json = read_safe_text_file(json_path, max_bytes=16 * 1024 * 1024, encoding="utf-8", label="XSS results JSON")
+        data = json.loads(raw_json)
         data["report_paths"] = {"html": html_path, "md": md_path, "json": json_path}
-        with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        _atomic_write_text(json_path, json.dumps(data, indent=2, ensure_ascii=False))
     except Exception:
         pass
     return {"html": html_path, "md": md_path, "json": json_path}
