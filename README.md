@@ -7,7 +7,7 @@
 [![Database](https://img.shields.io/badge/Storage-SQLite3-lightgrey.svg)](https://sqlite.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**BugHunter AI v2.0** is a strictly defensive security auditing workstation built for authorized internal assessments, security posture reviews, and defensive hardening. It combines passive reconnaissance, TLS/HTTP/email/HTML posture scoring, NVD CVE & CISA KEV correlation, non-destructive configuration checks, and **local, air-gapped LLMs via Ollama** (with optional Gemini/OpenAI fallback) to produce doctor-ready remediation reports.
+**BugHunter AI v2.1** is a security posture auditing and authorized-testing workstation built for defensive posture reviews, CVE/CISA KEV correlation, configuration hardening, and isolated XSS verification against authorized targets (`--xss` mode). It combines passive reconnaissance, TLS/HTTP/email/HTML posture scoring, NVD CVE & CISA KEV correlation, non-destructive defensive checks, optional active XSS verification against authorized scope, and **local, air-gapped LLMs via Ollama** (with optional Gemini/OpenAI fallback) to produce doctor-ready HTML, Markdown, JSON, and SARIF reports.
 
 ---
 
@@ -24,8 +24,14 @@
   - Automatically skips external OSINT and third-party threat-intel queries for private/internal targets (`localhost`, `.local`, `.internal`, RFC 1918/loopback IPs).
 - **🎨 Dark-Mode Desktop GUI & Headless CLI**:
   - Ergonomic CustomTkinter interface (`BugHunterSimple`) with real-time phase tracking, live logs, and one-click report opening, plus full headless CLI support (`python main.py --target ...`).
-- **📊 Doctor-Ready Reports (HTML, Markdown, JSON)**:
-  - Generates standalone CSP-hardened (`script-src 'none'`) HTML reports with `@media print` PDF styling, Markdown summaries, structured JSON reports, and prioritized remediation plans.
+- **📊 Doctor-Ready Reports (HTML, Markdown, JSON, SARIF)**:
+  - Generates standalone CSP-hardened (`script-src 'none'`) dark-mode HTML reports with `@media print` PDF styling, Markdown summaries, structured JSON reports, SARIF 2.1.0 output, and prioritized remediation plans.
+
+---
+
+## 📸 Report Preview
+
+![BugHunter AI Dark HTML Report](docs/screenshots/security_report.png)
 
 ---
 
@@ -77,7 +83,9 @@ bughunter-ai/
 │   │   ├── github_search.py   # GitHub defensive tool & domain secret-exposure search
 │   │   └── free_apis.py       # Opt-in urlscan.io, VirusTotal, AbuseIPDB & GreyNoise checks
 │   ├── scanner/
-│   │   └── scanner.py         # Non-destructive exposed path, TRACE, boundary, reflection & rule checks
+│   │   ├── scanner.py         # Non-destructive exposed path, TRACE, boundary, reflection & rule checks
+│   │   ├── xss_hunter.py      # Authorized scope-locked XSS verification bot (--xss)
+│   │   └── xss_report.py      # Standalone CSP-locked XSS HTML/Markdown report generator
 │   ├── ai_engine/
 │   │   └── engine.py          # Defensive AI routing (Ollama local LLM, Gemini, OpenAI)
 │   ├── defensive_rules.py     # Defensive audit catalog, tech-stack prioritization & text normalization
@@ -90,7 +98,12 @@ bughunter-ai/
 │   ├── test_core.py           # Config, DB schema & clipboard unit tests
 │   ├── test_modules.py        # Zero-network tests for rules, scanner, reporter, AI, NVD & pipeline
 │   ├── test_posture_audit.py  # Security posture grading, HTML asset rules & free APIs tests
-│   └── test_v2_defensive.py   # Comprehensive zero-network acceptance & integration tests
+│   ├── test_remediation_fixes.py # Regression tests for fail-closed grading, GET form parsing & recon
+│   ├── test_v2_defensive.py   # Comprehensive zero-network acceptance & integration tests
+│   ├── test_verify_ssl_setting.py # TLS verify_ssl enforcement tests
+│   ├── test_xss_exploit_marker.py # Exploit marker verification tests
+│   ├── test_xss_proof.py      # Proof URL & loopback XSS lab E2E tests
+│   └── xss_lab.py             # Deliberately vulnerable 127.0.0.1 XSS test server
 ├── config.py                  # Default settings, config.json persistence & BUGHUNTER_* env overrides
 ├── requirements.txt           # Python dependencies
 ├── launch.bat                 # One-click Windows launcher
@@ -129,15 +142,16 @@ pip install -r requirements.txt
 Start the desktop GUI:
 
 ```bash
-python main.py
+python main.py               # Single-window CustomTkinter workstation (BugHunterSimple)
+python main.py --workbench   # Multi-tab workbench (BugHunterApp)
 ```
-*Or double-click `launch.bat` on Windows.*
+*Or double-click `launch.bat` on Windows (checks local `venv`/`.venv` and Python 3.12 -> 3.11 -> 3.9).*
 
 Or run a headless CLI audit:
 
 ```bash
 python main.py --target example.com --no-ai
-python main.py --target https://app.example.com --posture-only --free-apis
+python main.py --target https://app.example.com --posture-only --free-apis --out ./audit_out
 ```
 
 ### 4. Running the Test Suite
@@ -155,8 +169,16 @@ python tests/xss_lab.py 8901
 python main.py --xss http://127.0.0.1:8901 --xss-no-confirm
 ```
 
-- By default, headless browser execution confirmation (`browser_confirm_redirect(..., allow_interaction=True)`) checks passive load first and only simulates up to 3 `Tab` keystrokes to test focus-triggered payloads (`interaction_used=True`); unassisted auto-fire remains distinct (`CRITICAL` vs `HIGH`).
-- Pass `--xss-no-confirm` to skip headless Chromium verification and `--xss-proof-url <url>` to customize the benign redirect proof host.
+- Headless browser execution confirmation (`browser_confirm_redirect(..., allow_interaction=True)`) requires the optional `playwright` package (`pip install playwright && playwright install chromium`) and is automatically skipped with an explanatory note when `playwright` is absent. Pass `--xss-no-confirm` to disable headless Chromium verification and `--xss-proof-url <url>` to customize the benign redirect proof host.
+
+---
+
+## 🔧 What Was Fixed
+
+- **Fail-Closed Unreachable Grading (`P0-1`)**: Targets that fail HTTP/TLS connectivity no longer receive a fabricated `Grade A (92/100)` or exit code `0`. `compute_security_score()`, `reporter`, and `main.py` now emit `UNREACHABLE (0/100)`, set SARIF `executionSuccessful: false`, and exit with code `2`.
+- **GET Form Query Parsing (`P0-2`)**: `XSSFinder.test_form()` now parses existing action query parameters via `urllib.parse.urlsplit` / `parse_qsl` before constructing probes, eliminating double-`?` URLs and false-positive XSS findings on unread form inputs.
+- **Authorized Internal Target Recon (`P1-1`)**: `HuntPipeline` now authorizes explicit non-IMDS internal targets in `fingerprint_headers()` and `get_robots_txt()` (`allow_private=True`) while keeping Cloud IMDS (`169.254.169.254`, `metadata.google.internal`) and public-to-private redirects blocked.
+- **Launcher, DB Isolation & Workbench Polish (`P1-2` / `P1-3` / `P2`)**: `launch.bat` checks local `venv`/`.venv` and Python `3.12`/`3.11`/`3.9`; CLI `--out` isolates `bughunter.db` inside the output directory; `db/database.py` initializes lazily without dirtying the repo on import; `audit_email_security()` and `enumerate_subdomains_dns()` skip IP/localhost targets and avoid false SPF/DMARC penalties on DNS timeouts; `BugHunterApp` avoids duplicate AI chat history turns; and Bugcrowd/Intigriti/XSS reports scrub IPs, secrets, and user paths.
 
 ---
 

@@ -7,6 +7,7 @@ Creates a dedicated output folder for every target.
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import sys
@@ -144,6 +145,7 @@ class HuntPipeline:
         self.use_free_apis = use_free_apis
         self.ai_provider = (ai_provider or "auto").lower()
         self.stop_flag = False
+        self.fatal_error: str | None = None
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
@@ -167,7 +169,9 @@ class HuntPipeline:
             if self.stop_flag: return
             self._phase_report()
         except Exception as e:
+            self.fatal_error = str(e)
             self.on_log(f"Pipeline error: {e}", "error")
+            self.on_done({"error": str(e), "dir": self.out_dir, "unreachable": True})
 
     def stop(self):
         self.stop_flag = True
@@ -231,7 +235,10 @@ class HuntPipeline:
         self.on_log("Fingerprinting headers and tech stack...", "info")
         try:
             from modules.recon.recon import fingerprint_headers
-            hfp = fingerprint_headers(self.target_url)
+            if "allow_private" in inspect.signature(fingerprint_headers).parameters:
+                hfp = fingerprint_headers(self.target_url, allow_private=is_private)
+            else:
+                hfp = fingerprint_headers(self.target_url)
             if "error" not in hfp:
                 self.tech_stack = hfp.get("tech_stack", [])
                 self._baseline_headers = hfp.get("headers", {}) or {}
@@ -302,7 +309,10 @@ class HuntPipeline:
         self.on_log("Checking robots.txt...", "info")
         try:
             from modules.recon.recon import get_robots_txt
-            robots = get_robots_txt(self.target_url)
+            if "allow_private" in inspect.signature(get_robots_txt).parameters:
+                robots = get_robots_txt(self.target_url, allow_private=is_private)
+            else:
+                robots = get_robots_txt(self.target_url)
             recon_data["robots"] = robots
             if robots.get("disallowed"):
                 self.on_log(f"robots.txt: {len(robots['disallowed'])} disallowed paths", "info")
@@ -327,10 +337,16 @@ class HuntPipeline:
                 "html_assets": posture.get("html_assets"),
             }
             sc = posture.get("scorecard", {})
-            self.on_log(
-                f"Security Posture Grade: {sc.get('grade', 'N/A')} ({sc.get('score', 0)}/100)",
-                "success" if sc.get("score", 0) >= 75 else "warning",
-            )
+            if sc.get("unreachable"):
+                self.on_log(
+                    f"Target unreachable: {sc.get('error') or 'HTTP/TLS checks could not connect'}",
+                    "error",
+                )
+            else:
+                self.on_log(
+                    f"Security Posture Grade: {sc.get('grade', 'N/A')} ({sc.get('score', 0)}/100)",
+                    "success" if sc.get("score", 0) >= 75 else "warning",
+                )
             for pf in posture.get("findings", []):
                 self._make_finding(
                     vuln_type=pf["vuln_type"],
@@ -397,12 +413,14 @@ class HuntPipeline:
         is_private = is_private_or_internal_target(self.hostname)
 
         if not self.posture_only:
-            # Warm CISA KEV catalog once per run
-            try:
-                from modules.intel.nvd_cve import get_kev_catalog, search_cves
-                get_kev_catalog()
-            except Exception as e:
-                self.on_log(f"CISA KEV warm error: {e}", "warning")
+            has_versioned_tech = any(_extract_tech_version(t) for t in self.tech_stack[:3])
+            # Warm CISA KEV catalog once per run only when versioned banners need CVE correlation
+            if has_versioned_tech:
+                try:
+                    from modules.intel.nvd_cve import get_kev_catalog, search_cves
+                    get_kev_catalog()
+                except Exception as e:
+                    self.on_log(f"CISA KEV warm error: {e}", "warning")
 
             # Search CVEs only for versioned technologies to avoid false positives
             if self.tech_stack:
@@ -676,6 +694,10 @@ Based on this defensive assessment, please:
 
             self.on_log(f"AI analyzing remediation priorities via {chosen}...", "info")
             ai_response = chat(prompt, provider=chosen)
+            if not isinstance(ai_response, str) or not ai_response.strip() or ai_response.lstrip().startswith(("❌", "⚠️")):
+                self.on_log(f"AI remediation unavailable ({ai_response.strip()[:120] if isinstance(ai_response, str) else 'empty response'})", "warning")
+                self.on_phase("ai", "done")
+                return
             self._save_text("ai_analysis.txt", ai_response)
             self.on_log("AI remediation analysis complete.", "success")
 
@@ -772,12 +794,18 @@ Based on this defensive assessment, please:
                 generate_doctor_brief(vuln_findings, self.target_url, defensive_grade=defensive_grade),
             )
 
+            unreachable = bool(
+                (isinstance(defensive_grade, dict) and defensive_grade.get("unreachable"))
+                or ((self.posture_report or {}).get("scorecard") or {}).get("unreachable")
+            )
+
             # Write summary
             summary = {
                 "target": self.target_url,
                 "domain": self.domain,
                 "scan_completed": datetime.now().isoformat(),
                 "defensive_grade": defensive_grade,
+                "unreachable": unreachable,
                 "total_findings": len(vuln_findings),
                 "critical": len([f for f in vuln_findings if f.get("severity") == "CRITICAL"]),
                 "high":     len([f for f in vuln_findings if f.get("severity") == "HIGH"]),
@@ -800,18 +828,28 @@ Based on this defensive assessment, please:
                 f"{defensive_grade.get('grade', 'N/A')} ({defensive_grade.get('score', 0)}/100)"
                 if isinstance(defensive_grade, dict) else "N/A"
             )
-            self.on_log(f"Report saved to: {self.out_dir}", "success")
+            self.on_log(f"Report saved to: {self.out_dir}", "info" if unreachable else "success")
             self.on_log(
                 f"Defensive Grade: {grade_str} | Total: {summary['total_findings']} findings | "
                 f"{summary['critical']} CRITICAL | {summary['high']} HIGH",
-                "success",
+                "error" if unreachable else "success",
             )
-            self.on_phase("report", "done")
-            self.on_done({"html": html_path, "md": md_path, "json": json_path, "sarif": sarif_path, "dir": self.out_dir, "summary": summary})
+            self.on_phase("report", "error" if unreachable else "done")
+            self.on_done({
+                "html": html_path,
+                "md": md_path,
+                "json": json_path,
+                "sarif": sarif_path,
+                "dir": self.out_dir,
+                "summary": summary,
+                "unreachable": unreachable,
+            })
 
         except Exception as e:
+            self.fatal_error = str(e)
             self.on_log(f"Report error: {e}", "error")
             self.on_phase("report", "error")
+            self.on_done({"error": str(e), "dir": self.out_dir, "unreachable": True})
 
     # ── Helpers ────────────────────────────────────────────────────────────────
 

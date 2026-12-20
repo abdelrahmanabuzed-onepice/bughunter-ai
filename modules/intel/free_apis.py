@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urlparse
 import requests
 
+from config import config
 from modules.scanner.scanner import _scrub_public_ips
 
 _INTERNAL_SUFFIXES = (
@@ -195,6 +196,7 @@ def query_urlscan(domain: str, api_key: str = "", timeout: float = 8.0) -> dict[
             params={"q": f"domain:{host}", "size": 5},
             headers=headers,
             timeout=safe_timeout,
+            verify=bool(config.get("verify_ssl", True)),
             allow_redirects=False,
         )
         if resp.status_code != 200:
@@ -237,6 +239,7 @@ def query_virustotal_domain(domain: str, api_key: str, timeout: float = 8.0) -> 
             f"https://www.virustotal.com/api/v3/domains/{host}",
             headers={"x-apikey": api_key, "User-Agent": "BugHunterAI/2.0"},
             timeout=safe_timeout,
+            verify=bool(config.get("verify_ssl", True)),
             allow_redirects=False,
         )
         if resp.status_code != 200:
@@ -279,6 +282,7 @@ def query_abuseipdb(domain: str, api_key: str, timeout: float = 8.0) -> dict[str
             params={"ipAddress": ip, "maxAgeInDays": 90},
             headers={"Key": api_key, "Accept": "application/json"},
             timeout=safe_timeout,
+            verify=bool(config.get("verify_ssl", True)),
             allow_redirects=False,
         )
         if resp.status_code != 200:
@@ -321,6 +325,7 @@ def query_greynoise(domain: str, api_key: str, timeout: float = 8.0) -> dict[str
                 "User-Agent": "BugHunterAI/2.0",
             },
             timeout=safe_timeout,
+            verify=bool(config.get("verify_ssl", True)),
             allow_redirects=False,
         )
         if resp.status_code == 200:

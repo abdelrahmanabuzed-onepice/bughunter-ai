@@ -6,4 +6,5 @@ python-whois>=0.8.0
 Pillow>=10.0.0
 lxml>=4.9.0
 urllib3>=2.0.0
-markdown>=3.5.0
+# Optional for --xss headless browser confirmation:
+# playwright>=1.40.0

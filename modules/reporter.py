@@ -28,12 +28,14 @@ SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 PRIORITY_ORDER = {"Immediate": 0, "Short-Term": 1, "Hardening": 2}
 
 GRADE_COLORS = {
-    "A+": "#10B981",
-    "A":  "#10B981",
-    "B":  "#3B82F6",
-    "C":  "#EAB308",
-    "D":  "#F97316",
-    "F":  "#EF4444",
+    "A+":          "#10B981",
+    "A":           "#10B981",
+    "B":           "#3B82F6",
+    "C":           "#EAB308",
+    "D":           "#F97316",
+    "F":           "#EF4444",
+    "UNREACHABLE": "#64748B",
+    "N/A":         "#64748B",
 }
 
 _MULTI_TITLE_TYPES = {"Security Posture", "Threat Intelligence", "Known CVE"}
@@ -145,11 +147,15 @@ def _grade_to_rating_label(grade: str) -> str:
         "C":  "Fair Security Posture (Hardening Required)",
         "D":  "Weak Security Posture (Prompt Remediation Required)",
         "F":  "Critical Risk Posture (Immediate Remediation Required)",
+        "UNREACHABLE": "Target Unreachable (Assessment Incomplete)",
+        "N/A": "Target Unreachable (Assessment Incomplete)",
     }
     return labels.get(str(grade or "").upper(), "Security Posture Assessment")
 
 
 def _build_grade_summary(grade: str, score: int, rating_label: str, findings: list[dict]) -> str:
+    if str(grade or "").upper() in ("UNREACHABLE", "N/A"):
+        return f"Assessment incomplete ({grade}, {score}/100) — {rating_label}. Target did not respond to live HTTP/TLS checks."
     counts = {sev: 0 for sev in SEVERITY_ORDER}
     for f in findings:
         sev = str(f.get("severity", "INFO")).upper()
@@ -183,14 +189,22 @@ def resolve_defensive_grade(
             try:
                 score = max(0, min(100, int(round(float(sc["score"])))))
                 grade = str(sc["grade"]).strip()
-                if grade and grade.upper() != "N/A":
+                is_unreachable = bool(sc.get("unreachable")) or grade.upper() == "UNREACHABLE"
+                if grade and (grade.upper() != "N/A" or is_unreachable):
+                    if is_unreachable and grade.upper() == "N/A":
+                        grade = "UNREACHABLE"
                     rating_label = str(sc.get("rating_label") or _grade_to_rating_label(grade))
-                    return {
+                    res = {
                         "grade": grade,
                         "score": score,
                         "rating_label": rating_label,
                         "summary": _build_grade_summary(grade, score, rating_label, clean_findings),
                     }
+                    if is_unreachable:
+                        res["unreachable"] = True
+                        if sc.get("error"):
+                            res["error"] = _scrub_report_text(sc["error"])
+                    return res
             except (TypeError, ValueError):
                 pass
 
@@ -340,6 +354,14 @@ def _build_executive_summary(
             counts[sev] += 1
 
     safe_exec_target = _scrub_report_text(target).replace("\r", " ").replace("\n", " ").strip()
+    if grade_info.get("unreachable") or str(grade_info.get("grade", "")).upper() == "UNREACHABLE":
+        err_detail = _scrub_report_text(grade_info.get("error") or "connection or TLS handshake failed")
+        return (
+            f"The defensive security assessment of {safe_exec_target} could not reach the target "
+            f"({grade_info['grade']}, {grade_info['score']}/100 — {grade_info['rating_label']}; "
+            f"reason: {err_detail}). Live HTTP/TLS posture checks were incomplete; verify host availability, "
+            "port, firewall rules, and network connectivity before re-running."
+        )
     parts = [
         f"This defensive security assessment of {safe_exec_target} resulted in an overall grade of "
         f"{grade_info['grade']} ({grade_info['score']}/100 — {grade_info['rating_label']})."
@@ -380,7 +402,7 @@ def _build_executive_summary(
         if tls.get("protocol"):
             extras.append(f"TLS negotiated {tls['protocol']}")
         email_p = posture_report.get("email_posture") or {}
-        if email_p:
+        if email_p and not email_p.get("note") and not email_p.get("error"):
             spf_txt = "SPF configured" if email_p.get("spf") else "SPF missing"
             dmarc_txt = "DMARC configured" if email_p.get("dmarc") else "DMARC missing"
             extras.append(f"Email authentication: {spf_txt}, {dmarc_txt}")
@@ -635,24 +657,27 @@ Potential security impact:
 
 def generate_bugcrowd(finding: dict, target: str) -> str:
     """Generate a Bugcrowd-style assessment summary."""
-    vuln_type = _finding_type(finding) or "Vulnerability"
-    title = _finding_title(finding)
-    url = finding.get("url", target)
-    param = finding.get("parameter", "N/A")
-    payload = finding.get("payload", "N/A")
+    vuln_type = _scrub_report_text(_finding_type(finding) or "Vulnerability")
+    title = _scrub_report_text(_finding_title(finding))
+    url = _scrub_report_text(finding.get("url", target))
+    param = _scrub_report_text(finding.get("parameter", "N/A"))
+    payload = _md_fence(finding.get("payload", "N/A"))
+    evidence = _scrub_report_text(
+        finding.get("evidence") or finding.get("description") or "The application exhibits the reported security misconfiguration."
+    )
 
     return f"""**Title:** {title}
 
 **VRT Category:** {_get_vrt_category(vuln_type, title)}
 
-**Severity:** {finding.get('severity', 'MEDIUM')} (CVSS {finding.get('cvss_score', finding.get('cvss', 'N/A'))})
+**Severity:** {_scrub_report_text(finding.get('severity', 'MEDIUM'))} (CVSS {finding.get('cvss_score', finding.get('cvss', 'N/A'))})
 
 ---
 
 **Description:**
 {_get_impact(vuln_type, title)}
 
-This issue was observed at `{url}` via parameter `{param}`.
+This issue was observed at `{_md_cell(url)}` via parameter `{_md_cell(param)}`.
 
 ---
 
@@ -668,14 +693,14 @@ Parameter: {param}={payload}
 The application should enforce proper validation, encoding, or security controls.
 
 **Actual Result:**
-{finding.get('evidence') or finding.get('description') or 'The application exhibits the reported security misconfiguration.'}
+{evidence}
 
 ---
 
 **Evidence Summary:**
-Parameter: `{param}`
-Verification Vector: `{payload}`
-Evidence: {finding.get('evidence') or finding.get('description') or 'N/A'}
+Parameter: `{_md_cell(param)}`
+Verification Vector: `{_md_cell(payload)}`
+Evidence: {evidence}
 
 ---
 
@@ -688,17 +713,18 @@ Evidence: {finding.get('evidence') or finding.get('description') or 'N/A'}
 
 def generate_intigriti(finding: dict, target: str) -> str:
     """Generate an Intigriti-style assessment summary."""
-    vuln_type = _finding_type(finding) or "Vulnerability"
-    title = _finding_title(finding)
-    url = finding.get("url", target)
-    param = finding.get("parameter", "N/A")
-    payload = finding.get("payload", "N/A")
+    vuln_type = _scrub_report_text(_finding_type(finding) or "Vulnerability")
+    title = _scrub_report_text(_finding_title(finding))
+    url = _scrub_report_text(finding.get("url", target))
+    param = _scrub_report_text(finding.get("parameter", "N/A"))
+    payload = _md_fence(finding.get("payload", "N/A"))
+    evidence = _scrub_report_text(finding.get("evidence") or finding.get("description") or "Condition confirmed")
 
     return f"""## Security Finding Report
 
 **Title:** {title}
 **Type:** {vuln_type}
-**Severity:** {finding.get('severity', 'MEDIUM')}
+**Severity:** {_scrub_report_text(finding.get('severity', 'MEDIUM'))}
 **CVSS Score:** {finding.get('cvss_score', finding.get('cvss', 'N/A'))}
 
 ---
@@ -707,8 +733,8 @@ def generate_intigriti(finding: dict, target: str) -> str:
 {_get_impact(vuln_type, title)}
 
 ### Affected Endpoint
-- **URL:** `{url}`
-- **Parameter:** `{param}`
+- **URL:** `{_md_cell(url)}`
+- **Parameter:** `{_md_cell(param)}`
 - **Method:** GET
 
 ### Verification Summary
@@ -719,9 +745,9 @@ def generate_intigriti(finding: dict, target: str) -> str:
 ```
 
 **Observation Steps:**
-1. Navigate to `{url}`
-2. Evaluate parameter `{param}` with `{payload}`
-3. Result: {finding.get('evidence') or finding.get('description') or 'Condition confirmed'}
+1. Navigate to `{_md_cell(url)}`
+2. Evaluate parameter `{_md_cell(param)}` with `{_md_cell(payload)}`
+3. Result: {evidence}
 
 ### Impact
 {_get_impact(vuln_type, title)}
@@ -1815,8 +1841,11 @@ def generate_sarif_report(
         )
 
     run_props: dict = {"target": _scrub_report_text(target)}
+    exec_ok = True
     if isinstance(defensive_grade, dict):
         run_props["defensive_grade"] = _scrub_report_obj(defensive_grade)
+        if defensive_grade.get("unreachable"):
+            exec_ok = False
 
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -1827,11 +1856,11 @@ def generate_sarif_report(
                     "driver": {
                         "name": "BugHunter AI",
                         "version": "2.0",
-                        "informationUri": "https://github.com/abdelrahman-abouzed/bughunter-ai",
+                        "informationUri": "https://github.com/abdelrahmanabuzed-onepice/bughunter-ai",
                         "rules": list(rules_by_id.values()),
                     }
                 },
-                "invocations": [{"executionSuccessful": True}],
+                "invocations": [{"executionSuccessful": exec_ok}],
                 "results": results,
                 "properties": run_props,
             }

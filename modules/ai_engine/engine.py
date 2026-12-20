@@ -4,11 +4,23 @@ Falls back to Gemini API (free tier) or OpenAI if configured.
 """
 from __future__ import annotations
 
+import inspect
 import requests
 import json
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from config import config
+
+
+def _accepts_verify(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "verify"
+        for p in sig.parameters.values()
+    )
 
 
 SYSTEM_PROMPT = """You are BugHunter AI, a defensive security auditor, posture analyst, and remediation advisor.
@@ -56,12 +68,14 @@ def _ollama_chat(message: str, history: list, stream_callback=None) -> str:
     messages.append({"role": "user", "content": message})
 
     try:
-        resp = requests.post(
-            f"{base_url}/api/chat",
-            json={"model": model, "messages": messages, "stream": bool(stream_callback)},
-            timeout=120,
-            stream=bool(stream_callback)
-        )
+        post_kwargs = {
+            "json": {"model": model, "messages": messages, "stream": bool(stream_callback)},
+            "timeout": 120,
+            "stream": bool(stream_callback),
+        }
+        if _accepts_verify(requests.post):
+            post_kwargs["verify"] = bool(config.get("verify_ssl", True))
+        resp = requests.post(f"{base_url}/api/chat", **post_kwargs)
         resp.raise_for_status()
 
         if stream_callback:
@@ -106,14 +120,19 @@ def _gemini_chat(message: str, history: list) -> str:
         contents.append({"role": "user", "parts": [{"text": message}]})
 
         for model_name in ("gemini-2.5-flash", "gemini-2.0-flash"):
-            resp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-                headers={"x-goog-api-key": key},
-                json={
+            post_kwargs = {
+                "headers": {"x-goog-api-key": key},
+                "json": {
                     "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
                     "contents": contents,
                 },
-                timeout=60
+                "timeout": 60,
+            }
+            if _accepts_verify(requests.post):
+                post_kwargs["verify"] = bool(config.get("verify_ssl", True))
+            resp = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                **post_kwargs,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -136,12 +155,14 @@ def _openai_chat(message: str, history: list) -> str:
         messages.extend(history)
         messages.append({"role": "user", "content": message})
 
-        resp = requests.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={"model": "gpt-4o-mini", "messages": messages},
-            timeout=60
-        )
+        post_kwargs = {
+            "headers": {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            "json": {"model": "gpt-4o-mini", "messages": messages},
+            "timeout": 60,
+        }
+        if _accepts_verify(requests.post):
+            post_kwargs["verify"] = bool(config.get("verify_ssl", True))
+        resp = requests.post("https://api.openai.com/v1/chat/completions", **post_kwargs)
         if resp.status_code == 200:
             return resp.json()["choices"][0]["message"]["content"]
         return f"❌ OpenAI error: HTTP {resp.status_code}"
@@ -208,7 +229,10 @@ def check_ollama_status() -> dict:
     """Check if Ollama is running and what models are available."""
     base_url = config.get("ollama_url", "http://localhost:11434")
     try:
-        resp = requests.get(f"{base_url}/api/tags", timeout=5)
+        get_kwargs = {"timeout": 5}
+        if _accepts_verify(requests.get):
+            get_kwargs["verify"] = bool(config.get("verify_ssl", True))
+        resp = requests.get(f"{base_url}/api/tags", **get_kwargs)
         if resp.status_code == 200:
             models = [m["name"] for m in resp.json().get("models", [])]
             return {"running": True, "models": models}

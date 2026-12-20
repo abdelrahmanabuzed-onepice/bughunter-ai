@@ -26,7 +26,26 @@ SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 
 
 def esc(text) -> str:
-    return html.escape(str(text if text is not None else ""), quote=True)
+    return html.escape(_scrub(text), quote=True)
+
+
+def _scrub(text) -> str:
+    raw = str(text if text is not None else "")
+    if not raw:
+        return ""
+    try:
+        from modules.reporter import _scrub_report_text
+        return _scrub_report_text(raw)
+    except Exception:
+        return raw
+
+
+def _md_cell(text) -> str:
+    return _scrub(text).replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("`", "'").strip()
+
+
+def _md_fence(text) -> str:
+    return _scrub(text).replace("`", "'")
 
 
 def _sort_key(f: dict):
@@ -233,11 +252,13 @@ on {esc(proof_host)}. No data was exfiltrated and no destructive action was perf
 def generate_md(agg: dict) -> str:
     s = _summary(agg.get("results", []))
     proof_url, proof_host = _proof_from_agg(agg)
+    safe_targets = ", ".join(_md_cell(t) for t in agg.get("targets", []))
+    safe_proof_host = _md_cell(proof_host)
     lines = [
         "# XSS Hunter Report (BugHunter AI v2.1)",
         "",
-        f"- **Run:** {agg.get('started')} → {agg.get('finished')}",
-        f"- **Targets:** {', '.join(agg.get('targets', []))}",
+        f"- **Run:** {_md_cell(agg.get('started'))} → {_md_cell(agg.get('finished'))}",
+        f"- **Targets:** {safe_targets}",
         f"- **Subdomains:** {s['subdomains']} · **Live hosts:** {s['live_hosts']} · "
         f"**Pages crawled:** {s['crawled']}",
         f"- **Findings:** {s['findings']} "
@@ -249,27 +270,27 @@ def generate_md(agg: dict) -> str:
     ]
     for f in s["all_findings"]:
         lines.append(
-            f"| {f.get('severity')} | {f.get('host')} | {f.get('vuln_type')} | "
-            f"{f.get('parameter')} | {f.get('context')} | "
-            f"{'✓' if f.get('confirmed') else '—'} | {f.get('url')} |"
+            f"| {_md_cell(f.get('severity'))} | {_md_cell(f.get('host'))} | {_md_cell(f.get('vuln_type'))} | "
+            f"{_md_cell(f.get('parameter'))} | {_md_cell(f.get('context'))} | "
+            f"{'✓' if f.get('confirmed') else '—'} | {_md_cell(f.get('url'))} |"
         )
     lines += ["", "## Details", ""]
     for f in s["all_findings"]:
         lines += [
-            f"### [{f.get('severity')}] {f.get('title')}",
-            f"- **URL:** {f.get('url')}",
-            f"- **Parameter:** `{f.get('parameter')}` · **Context:** {f.get('context')}",
-            f"- **Confirmed:** {('yes — HTTP 3xx redirect to ' + proof_host if str(f.get('context', '')).lower() == 'redirect' else 'yes — browser redirected to ' + proof_host) if f.get('confirmed') else 'no (reflection only)'}",
-            f"- **Payload:** `{f.get('payload')}`",
-            f"- **PoC:** `{f.get('poc_url')}`",
-            f"- **Evidence:** {f.get('evidence')}",
+            f"### [{_md_cell(f.get('severity'))}] {_md_cell(f.get('title'))}",
+            f"- **URL:** {_md_cell(f.get('url'))}",
+            f"- **Parameter:** `{_md_fence(f.get('parameter'))}` · **Context:** {_md_cell(f.get('context'))}",
+            f"- **Confirmed:** {('yes — HTTP 3xx redirect to ' + safe_proof_host if str(f.get('context', '')).lower() == 'redirect' else 'yes — browser redirected to ' + safe_proof_host) if f.get('confirmed') else 'no (reflection only)'}",
+            f"- **Payload:** `{_md_fence(f.get('payload'))}`",
+            f"- **PoC:** `{_md_fence(f.get('poc_url'))}`",
+            f"- **Evidence:** {_scrub(f.get('evidence'))}",
         ]
         exp = f.get("exploit") or {}
         if exp.get("marker"):
             state = "browser-verified" if exp.get("verified") else "fired, not browser-verified"
             lines += [
-                f"- **Exploit marker:** `{exp.get('marker')}` → `{exp.get('marked_proof_url')}` ({state})",
-                f"- **Marked PoC:** `{exp.get('poc_url')}`",
+                f"- **Exploit marker:** `{_md_fence(exp.get('marker'))}` → `{_md_fence(exp.get('marked_proof_url'))}` ({state})",
+                f"- **Marked PoC:** `{_md_fence(exp.get('poc_url'))}`",
             ]
         lines.append("")
     return "\n".join(lines)

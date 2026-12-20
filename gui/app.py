@@ -1546,10 +1546,11 @@ class BugHunterApp(ctk.CTk):
         self.ai_input.delete("1.0", "end")
         self._ai_chat_append(f"\n👤 **You:** {message}\n\n")
         self._ai_chat_append("🤖 **AI:** ")
+        prior_history = list(self.ai_history)
         self.ai_history.append({"role": "user", "content": message})
-        threading.Thread(target=self._do_ai_chat, args=(message,), daemon=True).start()
+        threading.Thread(target=self._do_ai_chat, args=(message, prior_history), daemon=True).start()
 
-    def _do_ai_chat(self, message: str):
+    def _do_ai_chat(self, message: str, history: list[dict] | None = None):
         streamed = False
 
         def stream_token(token: str):
@@ -1557,7 +1558,8 @@ class BugHunterApp(ctk.CTk):
             streamed = True
             self._safe_after(0, lambda t=token: self._ai_chat_append(t))
 
-        response = chat(message, self.ai_history, stream_callback=stream_token)
+        prior = list(history) if history is not None else list(self.ai_history[:-1])
+        response = chat(message, prior, stream_callback=stream_token)
         self.ai_history.append({"role": "assistant", "content": response})
 
         if not streamed and response:

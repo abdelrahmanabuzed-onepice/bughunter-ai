@@ -81,6 +81,8 @@ def grade_to_rating_label(grade: str) -> str:
         "C": "Fair Security Posture (Hardening Required)",
         "D": "Weak Security Posture (Prompt Remediation Required)",
         "F": "Critical Risk Posture (Immediate Remediation Required)",
+        "UNREACHABLE": "Target Unreachable (Assessment Incomplete)",
+        "N/A": "Target Unreachable (Assessment Incomplete)",
     }
     return mapping.get((grade or "").upper(), "Critical Risk Posture (Immediate Remediation Required)")
 
@@ -582,52 +584,76 @@ def audit_email_security(domain: str) -> dict[str, Any]:
             "issues": [],
             "error": "Invalid domain for email security audit.",
         }
-    root = orig_domain.split(":")[0].lower().rstrip(".")
+    raw_host = orig_domain.strip()
+    if raw_host.startswith("["):
+        end_b = raw_host.find("]")
+        root = (raw_host[1:end_b] if end_b != -1 else raw_host.strip("[]")).lower().rstrip(".")
+    elif raw_host.count(":") == 1:
+        root = raw_host.split(":")[0].lower().rstrip(".")
+    else:
+        root = raw_host.lower().rstrip(".")
     if root.startswith("www."):
         root = root[4:]
 
     out: dict[str, Any] = {
-        "domain": root,
+        "domain": _scrub_public_ips(root),
         "mx": [],
         "spf": None,
         "dmarc": None,
         "caa": [],
         "issues": [],
     }
+    is_ip_literal = False
+    try:
+        ipaddress.ip_address(root)
+        is_ip_literal = True
+    except ValueError:
+        pass
+    if is_ip_literal or root == "localhost" or root.endswith(".localhost"):
+        out["note"] = "IP/localhost target; DNS email security audit skipped."
+        return out
     if not _HAS_DNS:
         out["note"] = "dnspython not installed; DNS email audit skipped."
         return out
 
     resolver = dns.resolver.Resolver()
     resolver.lifetime = 5.0
+    dns_errors: list[str] = []
+
+    def _is_missing_dns_answer(exc: Exception) -> bool:
+        return isinstance(exc, (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.YXDOMAIN))
 
     try:
         mx_ans = resolver.resolve(root, "MX")
         out["mx"] = [str(r.exchange).rstrip(".") for r in mx_ans]
-    except Exception:
-        pass
+    except Exception as exc:
+        if not _is_missing_dns_answer(exc) and isinstance(exc, dns.exception.DNSException):
+            dns_errors.append(f"MX lookup failed: {_scrub_public_ips(str(exc))}")
 
     spf_records: list[str] = []
+    spf_lookup_failed = False
     try:
         txt_ans = resolver.resolve(root, "TXT")
         for r in txt_ans:
             txt = "".join(s.decode("utf-8", errors="ignore") if isinstance(s, bytes) else str(s) for s in r.strings).strip()
             if re.match(r"^v=spf1(?:\s|$)", txt, re.IGNORECASE):
                 spf_records.append(txt)
-    except Exception:
-        pass
+    except Exception as exc:
+        if not _is_missing_dns_answer(exc) and isinstance(exc, dns.exception.DNSException):
+            spf_lookup_failed = True
+            dns_errors.append(f"SPF lookup failed: {_scrub_public_ips(str(exc))}")
 
     if spf_records:
         out["spf"] = spf_records[0]
 
-    if not spf_records:
+    if not spf_records and not spf_lookup_failed:
         out["issues"].append((
             "LOW",
             "Missing SPF Record",
             f"No SPF (`v=spf1`) TXT record found for {root}, increasing email spoofing risk.",
             3.5,
         ))
-    else:
+    elif spf_records:
         if len(spf_records) > 1:
             out["issues"].append((
                 "MEDIUM",
@@ -714,26 +740,29 @@ def audit_email_security(domain: str) -> dict[str, Any]:
             ))
 
     dmarc_records: list[str] = []
+    dmarc_lookup_failed = False
     try:
         dmarc_ans = resolver.resolve(f"_dmarc.{root}", "TXT")
         for r in dmarc_ans:
             txt = "".join(s.decode("utf-8", errors="ignore") if isinstance(s, bytes) else str(s) for s in r.strings).strip()
             if re.match(r"^v=dmarc1(?:\s|;|$)", txt, re.IGNORECASE):
                 dmarc_records.append(txt)
-    except Exception:
-        pass
+    except Exception as exc:
+        if not _is_missing_dns_answer(exc) and isinstance(exc, dns.exception.DNSException):
+            dmarc_lookup_failed = True
+            dns_errors.append(f"DMARC lookup failed: {_scrub_public_ips(str(exc))}")
 
     if dmarc_records:
         out["dmarc"] = dmarc_records[0]
 
-    if not out["dmarc"]:
+    if not out["dmarc"] and not dmarc_lookup_failed:
         out["issues"].append((
             "LOW",
             "Missing DMARC Record",
             f"No `_dmarc.{root}` record found to enforce SPF/DKIM alignment.",
             3.5,
         ))
-    else:
+    elif out["dmarc"]:
         if len(dmarc_records) > 1:
             out["issues"].append((
                 "MEDIUM",
@@ -800,19 +829,26 @@ def audit_email_security(domain: str) -> dict[str, Any]:
                     2.6,
                 ))
 
+    caa_lookup_failed = False
     try:
         caa_ans = resolver.resolve(root, "CAA")
         out["caa"] = [str(r) for r in caa_ans]
-    except Exception:
-        pass
+    except Exception as exc:
+        if not _is_missing_dns_answer(exc) and isinstance(exc, dns.exception.DNSException):
+            caa_lookup_failed = True
+            dns_errors.append(f"CAA lookup failed: {_scrub_public_ips(str(exc))}")
 
-    if not out["caa"]:
+    if not out["caa"] and not caa_lookup_failed:
         out["issues"].append((
             "INFO",
             "Missing CAA DNS Record",
             f"No CAA record found for {root} to restrict which Certificate Authorities may issue TLS certificates.",
             0.0,
         ))
+
+    if dns_errors:
+        out["dns_errors"] = dns_errors
+        out["error"] = "; ".join(dns_errors)
 
     return out
 
@@ -985,6 +1021,22 @@ def compute_security_score(
     html_assets: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute a 0-100 Security Posture Score, A+..F letter grade, and rating label."""
+    if http_posture.get("error") and not tls.get("reachable"):
+        return {
+            "score": 0,
+            "grade": "UNREACHABLE",
+            "rating_label": "Target Unreachable (Assessment Incomplete)",
+            "unreachable": True,
+            "error": http_posture.get("error") or tls.get("error"),
+            "tls_protocol": None,
+            "tls_days_remaining": None,
+            "headers_present_count": 0,
+            "headers_missing_count": 0,
+            "spf_present": bool(email_posture.get("spf")),
+            "dmarc_present": bool(email_posture.get("dmarc")),
+            "caa_present": bool(email_posture.get("caa")),
+        }
+
     score = 100
 
     # TLS deductions
@@ -1059,7 +1111,10 @@ def run_posture_audit(target_url: str, timeout: float = 10.0) -> dict[str, Any]:
     html_body = http_posture.pop("html_body", "")
     html_assets = audit_html_assets(html_body, target_url)
     email_posture = audit_email_security(hostname)
-    well_known = audit_well_known(base_url, timeout=min(timeout, 6.0))
+    if http_posture.get("error") and not tls.get("reachable"):
+        well_known = {"security_txt": False, "robots_txt": False, "issues": [], "skipped": True}
+    else:
+        well_known = audit_well_known(base_url, timeout=min(timeout, 6.0))
     scorecard = compute_security_score(
         tls,
         http_posture,

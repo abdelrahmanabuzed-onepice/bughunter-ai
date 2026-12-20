@@ -50,12 +50,14 @@ SEV_COLOR = {
 }
 
 GRADE_COLOR = {
-    "A+": "#10B981",
-    "A":  "#10B981",
-    "B":  "#3B82F6",
-    "C":  "#EAB308",
-    "D":  "#F97316",
-    "F":  "#EF4444",
+    "A+":          "#10B981",
+    "A":           "#10B981",
+    "B":           "#3B82F6",
+    "C":           "#EAB308",
+    "D":           "#F97316",
+    "F":           "#EF4444",
+    "UNREACHABLE": "#64748B",
+    "N/A":         "#64748B",
 }
 
 PHASE_STATUS = {
@@ -897,6 +899,15 @@ class BugHunterSimple(ctk.CTk):
             )
             self.mode_switch.configure(state="normal")
             self.folder_btn.configure(state="normal")
+            if agg is None:
+                for widgets in self.phase_labels.values():
+                    sym, color = PHASE_STATUS["error"]
+                    widgets["status"].configure(text=f"{sym} Failed", text_color=color)
+                elapsed = int(time.time() - self.audit_start)
+                self.elapsed_lbl.configure(text=f"Failed after {elapsed // 60}m {elapsed % 60}s")
+                self.grade_rating_lbl.configure(text="XSS Hunt failed — check logs")
+                self._set_status("XSS Hunt failed — see live logs for details")
+                return
             for widgets in self.phase_labels.values():
                 sym, color = PHASE_STATUS["done"]
                 widgets["status"].configure(text=f"{sym} Complete", text_color=color)
@@ -997,7 +1008,16 @@ class BugHunterSimple(ctk.CTk):
             self.audit_btn.configure(
                 text="  🛡️  START AUDIT  ", fg_color=C["accent"], hover_color="#2563EB"
             )
+            self.mode_switch.configure(state="normal")
             self.folder_btn.configure(state="normal")
+            if report_paths.get("error"):
+                elapsed = int(time.time() - self.audit_start)
+                self.elapsed_lbl.configure(text=f"Failed after {elapsed // 60}m {elapsed % 60}s")
+                self.grade_badge.configure(text="ERR", fg_color=C["red"], text_color="#FFFFFF")
+                self.grade_score_lbl.configure(text="Score: — / 100")
+                self.grade_rating_lbl.configure(text="Assessment failed — check logs")
+                self._set_status(f"Audit failed: {report_paths.get('error')}")
+                return
             self.report_btn.configure(text="🩺 Doctor HTML Report")
             self._report_btns_shown = True
             self._repack_input_widgets()
@@ -1019,15 +1039,22 @@ class BugHunterSimple(ctk.CTk):
             self.grade_rating_lbl.configure(text=str(rating_label))
 
             count = summary.get("total_findings", 0)
-            self._set_status(
-                f"Audit complete — Grade {grade} ({score}/100) | {count} findings | "
-                f"{summary.get('critical', 0)} CRITICAL | {summary.get('high', 0)} HIGH"
-            )
-
-            self.log(
-                f"Audit complete! Grade {grade} ({score}/100) — Doctor Report: {report_paths.get('html', '')}",
-                "success",
-            )
+            unreachable = bool(report_paths.get("unreachable") or summary.get("unreachable"))
+            if unreachable:
+                self._set_status(f"Target unreachable — Grade {grade} ({score}/100) | Assessment incomplete")
+                self.log(
+                    f"Target unreachable — Grade {grade} ({score}/100) — Incomplete Report: {report_paths.get('html', '')}",
+                    "error",
+                )
+            else:
+                self._set_status(
+                    f"Audit complete — Grade {grade} ({score}/100) | {count} findings | "
+                    f"{summary.get('critical', 0)} CRITICAL | {summary.get('high', 0)} HIGH"
+                )
+                self.log(
+                    f"Audit complete! Grade {grade} ({score}/100) — Doctor Report: {report_paths.get('html', '')}",
+                    "success",
+                )
             if report_paths.get("html"):
                 webbrowser.open(f"file:///{report_paths['html'].replace(os.sep, '/')}")
 

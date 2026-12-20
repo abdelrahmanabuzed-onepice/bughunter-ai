@@ -1,7 +1,7 @@
 """
 BugHunter AI -- Main Entry Point
 Defensive Security Auditing Workstation supporting Desktop GUI (default),
-headless CLI mode (--target), and the XSS Hunter bot (--xss).
+7-tab Workbench (--workbench), headless CLI mode (--target), and XSS Hunter (--xss).
 """
 
 import argparse
@@ -13,6 +13,8 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(__file__))
 
+__version__ = "2.1.0"
+
 
 def _configure_windows_stdio():
     """Wrap Windows console streams as UTF-8 inside main() without breaking pytest capture."""
@@ -23,7 +25,19 @@ def _configure_windows_stdio():
             sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
 
+def _configure_cli_db(out_dir: str) -> None:
+    """Place bughunter.db inside the explicit output directory so the repo root stays clean."""
+    from db import database
+
+    database.set_db_path(os.path.join(os.path.abspath(out_dir), "bughunter.db"))
+
+
 def _print_done(res: dict):
+    if not isinstance(res, dict):
+        return
+    if res.get("error"):
+        print(f"\n[ERROR] Assessment failed: {res.get('error')}")
+        return
     summary = res.get("summary", {}) or {}
     grade_info = summary.get("defensive_grade") or {}
     grade = grade_info.get("grade") or (summary.get("posture_scorecard") or {}).get("grade", "N/A")
@@ -34,9 +48,11 @@ def _print_done(res: dict):
     grade_line = f"  Defensive Grade: {grade} ({score}/100)"
     if rating_label:
         grade_line += f" — {rating_label}"
+    unreachable = bool(res.get("unreachable") or summary.get("unreachable") or str(grade).upper() == "UNREACHABLE")
+    banner = "[FAILED / UNREACHABLE]" if unreachable else "[DONE]"
 
     print(
-        f"\n[DONE] Assessment reports saved in: {res.get('dir')}\n"
+        f"\n{banner} Assessment reports saved in: {res.get('dir')}\n"
         f"{grade_line}\n"
         f"  HTML: {res.get('html')}\n"
         f"  MD:   {res.get('md')}\n"
@@ -47,6 +63,7 @@ def _print_done(res: dict):
 
 def run_xss_cli(args):
     """Headless XSS Hunter bot: subdomains -> crawl -> test -> report."""
+    from modules.reporter import read_safe_text_file
     from modules.scanner.xss_hunter import run_xss_hunt
     from config import config as app_config
 
@@ -57,12 +74,17 @@ def run_xss_cli(args):
     targets = [t.strip() for t in re.split(r"[,\s]+", args.xss or "") if t.strip()]
     if args.xss_file:
         try:
-            with open(args.xss_file, "r", encoding="utf-8-sig") as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#"):
-                        targets.append(line)
-        except OSError as e:
+            raw_list = read_safe_text_file(
+                args.xss_file,
+                max_bytes=2 * 1024 * 1024,
+                encoding="utf-8-sig",
+                label="XSS targets file",
+            )
+            for line in raw_list.splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    targets.append(line)
+        except (OSError, ValueError) as e:
             print(f"[!] Cannot read targets file: {e}")
             sys.exit(1)
     if not targets:
@@ -70,6 +92,7 @@ def run_xss_cli(args):
         sys.exit(1)
 
     out_dir = args.out or os.path.join(os.path.dirname(__file__), "reports")
+    _configure_cli_db(out_dir)
     run_id = datetime.now().strftime("xss_%Y%m%d_%H%M%S")
     bot_dir = os.path.join(out_dir, run_id)
 
@@ -128,6 +151,7 @@ def run_cli(args):
     from modules.pipeline import HuntPipeline
 
     out_dir = args.out or os.path.join(os.path.dirname(__file__), "reports")
+    _configure_cli_db(out_dir)
     print(f"[BugHunter AI v2.0 CLI] Target: {args.target}")
     pipeline = HuntPipeline(
         target=args.target,
@@ -142,12 +166,25 @@ def run_cli(args):
         ai_provider=args.ai_provider,
     )
     pipeline.start()
+    sc = (pipeline.posture_report or {}).get("scorecard") or {}
+    if getattr(pipeline, "fatal_error", None) or sc.get("unreachable"):
+        sys.exit(2)
 
 
 def main():
     _configure_windows_stdio()
     parser = argparse.ArgumentParser(
         description="BugHunter AI v2.0 — Defensive Security Auditing Workstation"
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"BugHunter AI v{__version__}",
+    )
+    parser.add_argument(
+        "--workbench",
+        action="store_true",
+        help="Launch the multi-tab BugHunterApp desktop workbench instead of the single-window UI",
     )
     parser.add_argument(
         "--target",
@@ -176,7 +213,7 @@ def main():
     )
     parser.add_argument(
         "--out",
-        help="Custom output directory for assessment reports",
+        help="Custom output directory for assessment reports and session database",
     )
 
     # ── XSS Hunter bot mode ──
@@ -223,8 +260,12 @@ def main():
 
     print("BugHunter AI v2.0 -- Starting Defensive Auditing Workstation...")
     try:
-        from gui.simple_app import BugHunterSimple
-        app = BugHunterSimple()
+        if args.workbench:
+            from gui.app import BugHunterApp
+            app = BugHunterApp()
+        else:
+            from gui.simple_app import BugHunterSimple
+            app = BugHunterSimple()
         app.mainloop()
     except ImportError as e:
         print(f"Missing dependencies: {e}")

@@ -32,6 +32,7 @@ DEFAULTS = {
     "custom_headers": {},             # e.g. {"X-Authorized-Audit": "Internal-Security-Team"}
     "follow_redirects": True,
     "verify_ssl": True,
+    "allow_private_targets": False,
 
     # App Settings
     "theme": "dark",

@@ -146,11 +146,15 @@ def test_open_redirect_skips_non_redirect_param_names(monkeypatch):
     assert len(finder.findings) == 3
 
 
-def test_xss_lab_loopback_end_to_end(tmp_path):
+def test_xss_lab_loopback_end_to_end(tmp_path, monkeypatch):
     """Spin up tests/xss_lab.py on ephemeral 127.0.0.1 port and run XSSHunter offline."""
     import threading
     from http.server import HTTPServer
+    from db import database
     from tests.xss_lab import LabHandler
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "xss_lab.db"))
+    database.init_db()
 
     server = HTTPServer(("127.0.0.1", 0), LabHandler)
     port = server.server_address[1]
@@ -165,13 +169,16 @@ def test_xss_lab_loopback_end_to_end(tmp_path):
         agg = hunter.run()
         findings = agg["results"][0]["findings"]
         vuln_params = {(f["vuln_type"], f["parameter"]) for f in findings}
-        assert ("Cross-Site Scripting (XSS)", "q") in vuln_params
-        assert ("Cross-Site Scripting (XSS)", "name") in vuln_params
-        assert ("Cross-Site Scripting (XSS)", "text") in vuln_params
-        assert ("Cross-Site Scripting (XSS)", "message") in vuln_params
-        assert ("Open Redirect", "url") in vuln_params
-        # Control endpoint (/safe?q=...) must NOT raise a finding
+        assert vuln_params == {
+            ("Cross-Site Scripting (XSS)", "q"),
+            ("Cross-Site Scripting (XSS)", "name"),
+            ("Cross-Site Scripting (XSS)", "text"),
+            ("Cross-Site Scripting (XSS)", "message"),
+            ("Open Redirect", "url"),
+        }
+        # Control endpoint (/safe?q=...) and unread GET form field 'display' must NOT raise findings
         assert not any("/safe" in (f.get("url") or "") for f in findings)
+        assert not any("??" in (f.get("poc_url") or "") for f in findings)
     finally:
         server.shutdown()
         server.server_close()

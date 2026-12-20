@@ -172,13 +172,68 @@ COMMON_SUBDOMAINS = [
 ]
 
 
+def _is_cloud_imds_host_or_ip(raw_host: str) -> bool:
+    host = (raw_host or "").strip().strip("[]").split("%", 1)[0].rstrip(".").lower()
+    if not host:
+        return True
+    if host in _CLOUD_IMDS_HOSTS or host in _CLOUD_IMDS_IPS:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        if mapped is not None:
+            ip_obj = mapped
+        return str(ip_obj) in _CLOUD_IMDS_IPS
+    except ValueError:
+        try:
+            packed = socket.inet_aton(host)
+            return str(ipaddress.IPv4Address(packed)) in _CLOUD_IMDS_IPS
+        except OSError:
+            pass
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+            mapped = getattr(ip_obj, "ipv4_mapped", None)
+            if mapped is not None:
+                ip_obj = mapped
+            if str(ip_obj) in _CLOUD_IMDS_IPS:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _is_ip_or_localhost(domain: str) -> bool:
+    raw = (domain or "").strip()
+    if raw.startswith("["):
+        end_b = raw.find("]")
+        clean = (raw[1:end_b] if end_b != -1 else raw.strip("[]")).lower().rstrip(".")
+    elif raw.count(":") == 1:
+        clean = raw.split(":", 1)[0].lower().rstrip(".")
+    else:
+        clean = raw.lower().rstrip(".")
+    if not clean or clean == "localhost" or clean.endswith(".localhost"):
+        return True
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        return False
+
+
 def enumerate_subdomains_dns(domain: str, callback=None) -> list[dict]:
     """Enumerate common subdomains via passive DNS resolution."""
-    if dns is None:
+    if dns is None or _is_ip_or_localhost(domain):
         return []
+    clean = (domain or "").strip().lower().rstrip(".")
     found = []
     for sub in COMMON_SUBDOMAINS:
-        fqdn = f"{sub}.{domain}"
+        fqdn = f"{sub}.{clean}"
         try:
             answers = dns.resolver.resolve(fqdn, "A")
             ips = [str(r) for r in answers]
@@ -289,7 +344,7 @@ def wayback_interesting_urls(domain: str) -> dict:
 def get_dns_records(domain: str) -> dict:
     """Retrieve all DNS record types for a domain."""
     records = {}
-    if dns is None:
+    if dns is None or _is_ip_or_localhost(domain):
         return {rtype: [] for rtype in ["A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA"]}
     for rtype in ["A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA"]:
         try:
@@ -302,8 +357,8 @@ def get_dns_records(domain: str) -> dict:
 
 # ── HTTP Header Fingerprinting ─────────────────────────────────────────────────
 
-def _normalize_public_http_url(raw_url: str) -> str:
-    """Validate and normalize an external HTTP(S) target URL, rejecting non-HTTP schemes, control chars, and internal SSRF targets."""
+def _normalize_http_target_url(raw_url: str, *, allow_private: bool = False) -> str:
+    """Validate and normalize an HTTP(S) target URL, always rejecting control chars, non-HTTP schemes, and Cloud IMDS."""
     s = (raw_url or "").strip()
     low = s.lower()
     if not s or any(ch in s for ch in ("\r", "\n", "\x00")) or "%0d" in low or "%0a" in low or "%00" in low:
@@ -315,16 +370,32 @@ def _normalize_public_http_url(raw_url: str) -> str:
         return ""
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return ""
-    if is_private_or_internal_target(candidate):
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or _is_cloud_imds_host_or_ip(host):
+        return ""
+    eff_allow_private = allow_private or bool(config.get("allow_private_targets", False))
+    if not eff_allow_private and is_private_or_internal_target(candidate):
         return ""
     return candidate
 
 
-def _safe_recon_get(raw_url: str, headers: dict[str, str], max_redirects: int = 5):
-    """Fetch an external HTTP(S) URL with per-hop SSRF validation on redirects."""
-    current = _normalize_public_http_url(raw_url)
+def _normalize_public_http_url(raw_url: str) -> str:
+    """Backward-compatible helper enforcing public-only targets."""
+    return _normalize_http_target_url(raw_url, allow_private=False)
+
+
+def _safe_recon_get(
+    raw_url: str,
+    headers: dict[str, str],
+    max_redirects: int = 5,
+    *,
+    allow_private_initial: bool = False,
+):
+    """Fetch an HTTP(S) URL with per-hop SSRF/IMDS validation on redirects."""
+    current = _normalize_http_target_url(raw_url, allow_private=allow_private_initial)
     if not current:
         raise ValueError("Blocked non-HTTP(S) or private/internal/IMDS recon target.")
+    initial_was_private = is_private_or_internal_target(current)
     timeout = config.get("timeout", 10)
     verify = config.get("verify_ssl", True)
     for _ in range(max_redirects + 1):
@@ -340,7 +411,7 @@ def _safe_recon_get(raw_url: str, headers: dict[str, str], max_redirects: int = 
             if not location:
                 return resp
             next_url = urljoin(current, location)
-            safe_next = _normalize_public_http_url(next_url)
+            safe_next = _normalize_http_target_url(next_url, allow_private=initial_was_private)
             if not safe_next:
                 raise ValueError("Blocked HTTP redirect to private/internal/IMDS or non-HTTP target.")
             current = safe_next
@@ -349,11 +420,11 @@ def _safe_recon_get(raw_url: str, headers: dict[str, str], max_redirects: int = 
     raise ValueError("Too many HTTP redirects during recon fetch.")
 
 
-def fingerprint_headers(url: str) -> dict:
+def fingerprint_headers(url: str, *, allow_private: bool = False) -> dict:
     """Analyze HTTP headers for server, tech stack, and security misconfigs."""
     req_headers = get_headers()
     try:
-        resp = _safe_recon_get(url, req_headers)
+        resp = _safe_recon_get(url, req_headers, allow_private_initial=allow_private)
         h = dict(resp.headers)
         sec_headers = grade_security_headers(h)
         cors_info = analyze_cors_headers(h, request_origin=req_headers.get("Origin", ""))
@@ -533,13 +604,17 @@ def whois_lookup(domain: str) -> dict:
 
 # ── robots.txt & sitemap ───────────────────────────────────────────────────────
 
-def get_robots_txt(base_url: str) -> dict:
+def get_robots_txt(base_url: str, *, allow_private: bool = False) -> dict:
     """Fetch and parse robots.txt for disallowed paths."""
-    safe_base = _normalize_public_http_url(base_url)
+    safe_base = _normalize_http_target_url(base_url, allow_private=allow_private)
     if not safe_base:
         return {"error": "Blocked non-HTTP(S) or private/internal/IMDS robots.txt target."}
     try:
-        resp = _safe_recon_get(f"{safe_base.rstrip('/')}/robots.txt", get_headers())
+        resp = _safe_recon_get(
+            f"{safe_base.rstrip('/')}/robots.txt",
+            get_headers(),
+            allow_private_initial=allow_private,
+        )
         if resp.status_code == 200:
             lines = resp.text.splitlines()
             disallowed = [l.split(":", 1)[1].strip() for l in lines

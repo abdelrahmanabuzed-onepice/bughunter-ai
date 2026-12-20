@@ -6,6 +6,7 @@ Searches for defensive security tools and leaked credential exposure referencing
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import sys
@@ -53,15 +54,28 @@ def _headers() -> dict[str, str]:
     return h
 
 
+def _accepts_verify(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "verify"
+        for p in sig.parameters.values()
+    )
+
+
 def search_repos(query: str, sort: str = "stars", per_page: int = 15) -> list[dict[str, Any]]:
     """Search GitHub repositories by query."""
     try:
-        resp = requests.get(
-            f"{GH_API}/search/repositories",
-            headers=_headers(),
-            params={"q": query, "sort": sort, "per_page": per_page},
-            timeout=config["timeout"],
-        )
+        kw: dict[str, Any] = {
+            "headers": _headers(),
+            "params": {"q": query, "sort": sort, "per_page": per_page},
+            "timeout": config["timeout"],
+        }
+        if _accepts_verify(requests.get):
+            kw["verify"] = bool(config.get("verify_ssl", True))
+        resp = requests.get(f"{GH_API}/search/repositories", **kw)
         if resp.status_code == 200:
             items = resp.json().get("items", [])
             return [
@@ -90,12 +104,14 @@ def search_code(query: str, language: str = "", per_page: int = 10) -> list[dict
     if language:
         q += f" language:{language}"
     try:
-        resp = requests.get(
-            f"{GH_API}/search/code",
-            headers=_headers(),
-            params={"q": q, "per_page": per_page},
-            timeout=config["timeout"],
-        )
+        kw: dict[str, Any] = {
+            "headers": _headers(),
+            "params": {"q": q, "per_page": per_page},
+            "timeout": config["timeout"],
+        }
+        if _accepts_verify(requests.get):
+            kw["verify"] = bool(config.get("verify_ssl", True))
+        resp = requests.get(f"{GH_API}/search/code", **kw)
         if resp.status_code == 200:
             items = resp.json().get("items", [])
             return [
@@ -130,11 +146,13 @@ def search_security_tools(category: str = "recon") -> list[dict[str, Any]]:
 def get_readme(repo_full_name: str) -> str:
     """Fetch the README of a GitHub repository."""
     try:
-        resp = requests.get(
-            f"{GH_API}/repos/{repo_full_name}/readme",
-            headers={**_headers(), "Accept": "application/vnd.github.raw+json"},
-            timeout=config["timeout"],
-        )
+        kw: dict[str, Any] = {
+            "headers": {**_headers(), "Accept": "application/vnd.github.raw+json"},
+            "timeout": config["timeout"],
+        }
+        if _accepts_verify(requests.get):
+            kw["verify"] = bool(config.get("verify_ssl", True))
+        resp = requests.get(f"{GH_API}/repos/{repo_full_name}/readme", **kw)
         if resp.status_code == 200:
             return resp.text[:3000]
         return f"[!] Could not fetch README (HTTP {resp.status_code})"
@@ -145,11 +163,13 @@ def get_readme(repo_full_name: str) -> str:
 def get_file_content(repo_full_name: str, file_path: str) -> str:
     """Fetch raw content of a specific file in a repo."""
     try:
-        resp = requests.get(
-            f"{GH_API}/repos/{repo_full_name}/contents/{file_path}",
-            headers={**_headers(), "Accept": "application/vnd.github.raw+json"},
-            timeout=config["timeout"],
-        )
+        kw: dict[str, Any] = {
+            "headers": {**_headers(), "Accept": "application/vnd.github.raw+json"},
+            "timeout": config["timeout"],
+        }
+        if _accepts_verify(requests.get):
+            kw["verify"] = bool(config.get("verify_ssl", True))
+        resp = requests.get(f"{GH_API}/repos/{repo_full_name}/contents/{file_path}", **kw)
         if resp.status_code == 200:
             return resp.text[:5000]
         return f"[!] HTTP {resp.status_code}"

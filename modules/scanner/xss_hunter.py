@@ -30,6 +30,7 @@ Safety model (authorized internal assessments ONLY):
 from __future__ import annotations
 
 import concurrent.futures
+import inspect
 import ipaddress
 import json
 import logging
@@ -40,7 +41,7 @@ import socket
 import string
 import time
 from datetime import datetime
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunparse, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -257,6 +258,13 @@ def _replace_query_param(params: list[tuple[str, str]], target_name: str, new_va
     """Encode query parameters preserving sibling params while replacing only `target_name`."""
     updated = [(k, new_val if k == target_name else v) for k, v in params]
     return urlencode(updated)
+
+
+def _build_url_with_query(base: str, qs: str) -> str:
+    """Safely attach an encoded query string without producing double-'?' URLs."""
+    parsed = urlsplit(base)
+    clean_base = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    return f"{clean_base}?{qs}" if qs else clean_base
 
 
 def detect_dom_xss_sinks(html: str) -> list[dict]:
@@ -767,7 +775,7 @@ class XSSFinder:
         marked_proof = mark_proof_url(self.proof_url, marker)
         marked_js = f"location='{marked_proof}'"
         marked_payload = payload.replace(self.js_exec, marked_js)
-        marked_poc = base + "?" + _replace_query_param(params, pname, marked_payload)
+        marked_poc = _build_url_with_query(base, _replace_query_param(params, pname, marked_payload))
 
         r = self._get(marked_poc)
         time.sleep(self.delay)
@@ -783,7 +791,10 @@ class XSSFinder:
             "fired_at": datetime.now().isoformat(),
         }
         if self.confirm:
-            res = browser_confirm_redirect(marked_poc, proof_url=marked_proof)
+            confirm_kwargs = {"proof_url": marked_proof}
+            if "verify_ssl" in inspect.signature(browser_confirm_redirect).parameters:
+                confirm_kwargs["verify_ssl"] = self.verify_ssl
+            res = browser_confirm_redirect(marked_poc, **confirm_kwargs)
             info["verified"] = bool(res.get("confirmed"))
             info["final_url"] = str(res.get("final_url") or "")
             info["note"] = str(res.get("note") or "")
@@ -822,7 +833,7 @@ class XSSFinder:
 
         # 1. independent delimiter canary reflection
         canary = _build_canary_probe(mk)
-        r = self._get(base + "?" + _replace_query_param(base_params, pname, canary))
+        r = self._get(_build_url_with_query(base, _replace_query_param(base_params, pname, canary)))
         if r is None:
             return 0
         body = r.text
@@ -840,7 +851,7 @@ class XSSFinder:
             if self.stop_flag():
                 break
             qs = _replace_query_param(base_params, pname, payload)
-            poc_url = base + "?" + qs
+            poc_url = _build_url_with_query(base, qs)
             r2 = self._get(poc_url)
             time.sleep(self.delay)
             if r2 is None:
@@ -852,7 +863,10 @@ class XSSFinder:
                 interaction_used = False
                 confirm_note = ""
                 if self.confirm:
-                    res = browser_confirm_redirect(poc_url, proof_url=self.proof_url)
+                    confirm_kwargs = {"proof_url": self.proof_url}
+                    if "verify_ssl" in inspect.signature(browser_confirm_redirect).parameters:
+                        confirm_kwargs["verify_ssl"] = self.verify_ssl
+                    res = browser_confirm_redirect(poc_url, **confirm_kwargs)
                     confirmed = bool(res.get("confirmed"))
                     interaction_used = bool(res.get("interaction_used"))
                     confirm_note = res.get("note", "")
@@ -903,14 +917,17 @@ class XSSFinder:
             return 0
         fields = {i["name"]: "" for i in form["inputs"] if i["name"]}
         if form["method"] == "get":
-            get_params = [(n, fields[n]) for n in fields]
+            parsed_act = urlsplit(action)
+            clean_action = urlunsplit((parsed_act.scheme, parsed_act.netloc, parsed_act.path, "", ""))
+            existing_q = [(k, v) for k, v in parse_qsl(parsed_act.query, keep_blank_values=True) if k not in fields]
+            get_params = existing_q + [(n, fields[n]) for n in fields]
             for inp in form["inputs"]:
                 if self.stop_flag():
                     break
                 name = inp["name"]
                 if inp.get("type") in ("submit", "hidden"):
                     continue
-                added += self._test_param(action, name, fields.get(name, ""), params=get_params)
+                added += self._test_param(clean_action, name, fields.get(name, ""), params=get_params)
             return added
 
         for inp in form["inputs"]:
@@ -1065,7 +1082,8 @@ def _landed_google(url: str) -> bool:
 
 def browser_confirm_redirect(poc_url: str, wait_seconds: int = 10,
                              allow_interaction: bool = True,
-                             proof_url: str = GOOGLE_PROOF_URL) -> dict:
+                             proof_url: str = GOOGLE_PROOF_URL,
+                             verify_ssl: bool | None = None) -> dict:
     """Load the PoC URL in headless Chromium; XSS confirmed if the benign JS
     redirect lands on the configured proof URL's host.
     Returns {confirmed, note, final_url, interaction_used}.
@@ -1084,6 +1102,11 @@ def browser_confirm_redirect(poc_url: str, wait_seconds: int = 10,
         from playwright.sync_api import sync_playwright
     except ImportError:
         return {**_no, "note": "playwright not installed"}
+    if verify_ssl is None:
+        from config import config as app_config
+        eff_verify = bool(app_config.get("verify_ssl", True))
+    else:
+        eff_verify = bool(verify_ssl)
     try:
         with sync_playwright() as p:
             try:
@@ -1091,7 +1114,7 @@ def browser_confirm_redirect(poc_url: str, wait_seconds: int = 10,
             except Exception as e:
                 return {**_no, "note": f"chromium launch failed: {e}"}
             try:
-                ctx = browser.new_context(ignore_https_errors=True)
+                ctx = browser.new_context(ignore_https_errors=not eff_verify)
                 page = ctx.new_page()
                 page.goto(poc_url, wait_until="domcontentloaded", timeout=15000)
                 # Poll the URL instead of wait_for_url(): works for any proof
@@ -1300,8 +1323,9 @@ class XSSHunter:
 
         from modules.reporter import _atomic_write_text
 
-        _atomic_write_text(os.path.join(self.out_dir, f"subdomains_{hostname}.txt"), "\n".join(subs))
-        _atomic_write_text(os.path.join(self.out_dir, f"crawled_{hostname}.txt"), "\n".join(dict.fromkeys(crawled_urls)))
+        safe_host = re.sub(r"[^A-Za-z0-9._-]+", "_", hostname).strip("_") or "target"
+        _atomic_write_text(os.path.join(self.out_dir, f"subdomains_{safe_host}.txt"), "\n".join(subs))
+        _atomic_write_text(os.path.join(self.out_dir, f"crawled_{safe_host}.txt"), "\n".join(dict.fromkeys(crawled_urls)))
 
         self.results.append({
             "target": raw_target, "hostname": hostname, "session_id": session_id,
