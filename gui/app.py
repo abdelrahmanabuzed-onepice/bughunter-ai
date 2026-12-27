@@ -38,12 +38,15 @@ from modules.intel.github_search import (
 from modules.intel.nvd_cve import get_kev_catalog, get_recent_cves, lookup_cve, search_cves
 from modules.recon.posture_audit import grade_to_rating_label, run_posture_audit
 from modules.recon.recon import (
+    analyze_dns_records_cloudflare,
+    audit_cloudflare_origin_exposure,
     enumerate_subdomains_crtsh,
     enumerate_subdomains_dns,
     fingerprint_headers,
     get_dns_records,
     get_headers,
     get_robots_txt,
+    is_cloudflare_ip,
     is_private_or_internal_target,
     wayback_interesting_urls,
     whois_lookup,
@@ -810,6 +813,7 @@ class BugHunterApp(ctk.CTk):
             ("📜 Subdomains (crt.sh)", lambda: self._run_recon("crt")),
             ("🕰️ Wayback Machine URLs", lambda: self._run_recon("wayback")),
             ("📋 DNS Records", lambda: self._run_recon("dns_records")),
+            ("🛡️ Cloudflare Origin Audit", lambda: self._run_recon("cloudflare")),
             ("🔧 Header Fingerprint", lambda: self._run_recon("headers")),
             ("🔍 WHOIS Lookup", lambda: self._run_recon("whois")),
             ("🤖 robots.txt / sitemap", lambda: self._run_recon("robots")),
@@ -850,6 +854,54 @@ class BugHunterApp(ctk.CTk):
         self.terminal.log(f"Starting passive recon [{mode}] on {domain}", "info")
         threading.Thread(target=self._do_recon, args=(mode, domain, url), daemon=True).start()
 
+    def _format_cloudflare_audit(self, cf_audit: dict) -> list[str]:
+        lines = [
+            f"=== Cloudflare Origin Exposure Audit: {cf_audit.get('domain', '')} ===",
+            f"  Status: {cf_audit.get('status', 'UNKNOWN')} | "
+            f"Cloudflare Fronting: {'YES' if cf_audit.get('cloudflare_detected') else 'NO'}",
+        ]
+        if cf_audit.get("skipped_private"):
+            lines.append("  ℹ Skipped for private/internal target.")
+            lines.append("")
+            return lines
+
+        if cf_audit.get("signals"):
+            lines.append("  [Cloudflare Detection Signals]")
+            for sig in cf_audit["signals"]:
+                lines.append(f"    • {sig}")
+
+        if cf_audit.get("apex_cloudflare_ips") or cf_audit.get("apex_direct_ips"):
+            cf_str = ", ".join(cf_audit.get("apex_cloudflare_ips") or []) or "None"
+            direct_str = ", ".join(cf_audit.get("apex_direct_ips") or []) or "None"
+            lines.append(f"  [Apex DNS] Cloudflare Edge: {cf_str} | Direct Non-CF: {direct_str}")
+
+        unproxied = cf_audit.get("unproxied_subdomains") or []
+        if unproxied:
+            lines.append(f"  [Unproxied Subdomains ({len(unproxied)})]")
+            for sub in unproxied[:25]:
+                lines.append(
+                    f"    ⚠ {sub['subdomain']} ({sub.get('source', 'dns')}) → {', '.join(sub.get('direct_ips', []))}"
+                )
+
+        candidates = cf_audit.get("origin_candidates") or []
+        if candidates:
+            lines.append(f"  [Potential Origin IP Candidates ({len(candidates)})]")
+            for cand in candidates:
+                hosts = ", ".join(cand.get("hostnames", [])[:5]) or "—"
+                srcs = ", ".join(cand.get("sources", []))
+                lines.append(f"    [{cand['confidence']}] {cand['ip']}  (sources: {srcs} | hosts: {hosts})")
+                for reason in cand.get("reasons", [])[:3]:
+                    lines.append(f"      - {reason}")
+        elif cf_audit.get("cloudflare_detected"):
+            lines.append("  ✓ No unproxied origin IP candidates exposed across audited DNS/MX/SPF/subdomains.")
+
+        if cf_audit.get("remediation"):
+            lines.append("  [Defensive Hardening]")
+            for step in cf_audit["remediation"]:
+                lines.append(f"    • {step}")
+        lines.append("")
+        return lines
+
     def _do_recon(self, mode: str, domain: str, url: str):
         def write(text: str):
             self._safe_after(0, lambda t=text: (
@@ -869,22 +921,66 @@ class BugHunterApp(ctk.CTk):
         if is_private:
             write("ℹ Private/internal target detected — external OSINT lookups (crt.sh, Wayback, WHOIS) are skipped.")
 
+        dns_sub_results: list[dict] = []
+        crt_results: list[dict] = []
+        dns_records_data: dict | None = None
+        header_data: dict | None = None
+
         if mode in ("dns", "full"):
             write(f"=== DNS Subdomain Enumeration: {domain} ===")
-            results = enumerate_subdomains_dns(
-                domain, callback=lambda r: write(f"  ✓ {r['subdomain']} → {', '.join(r['ips'])}")
-            )
-            write(f"Found {len(results)} subdomains via DNS\n")
-            self.terminal.log(f"DNS lookup: {len(results)} subdomains found", "success")
+
+            def _on_sub_hit(r: dict):
+                ips = r.get("ips") or []
+                if r.get("cloudflare_proxied"):
+                    tag = " [CF Proxied]"
+                elif r.get("direct_ips"):
+                    tag = " [DIRECT / Unproxied]"
+                else:
+                    tag = ""
+                write(f"  ✓ {r['subdomain']} → {', '.join(ips)}{tag}")
+
+            dns_sub_results = enumerate_subdomains_dns(domain, callback=_on_sub_hit)
+            write(f"Found {len(dns_sub_results)} subdomains via DNS\n")
+            self.terminal.log(f"DNS lookup: {len(dns_sub_results)} subdomains found", "success")
+
+            if mode == "dns" and not is_private:
+                cf_audit = audit_cloudflare_origin_exposure(
+                    domain,
+                    subdomains=dns_sub_results,
+                    include_crtsh=False,
+                    include_dns_subs=False,
+                    include_headers=True,
+                )
+                for line in self._format_cloudflare_audit(cf_audit):
+                    write(line)
+                self.terminal.log(
+                    f"Cloudflare audit (DNS): {cf_audit.get('status')} ({len(cf_audit.get('origin_candidates', []))} candidate(s))",
+                    "warning" if cf_audit.get("origin_candidates") else "info",
+                )
 
         if mode in ("crt", "full") and not is_private:
             write(f"=== crt.sh Certificate Transparency: {domain} ===")
-            results = enumerate_subdomains_crtsh(domain)
-            for r in results:
+            crt_results = enumerate_subdomains_crtsh(domain)
+            for r in crt_results:
                 if "error" not in r:
                     write(f"  ✓ {r['subdomain']} (logged: {r.get('logged_at', '')})")
-            write(f"Found {len(results)} entries via crt.sh\n")
-            self.terminal.log(f"crt.sh: {len(results)} entries found", "success")
+            write(f"Found {len(crt_results)} entries via crt.sh\n")
+            self.terminal.log(f"crt.sh: {len(crt_results)} entries found", "success")
+
+            if mode == "crt":
+                cf_audit = audit_cloudflare_origin_exposure(
+                    domain,
+                    crtsh_subdomains=crt_results,
+                    include_crtsh=False,
+                    include_dns_subs=False,
+                    include_headers=True,
+                )
+                for line in self._format_cloudflare_audit(cf_audit):
+                    write(line)
+                self.terminal.log(
+                    f"Cloudflare audit (crt.sh): {cf_audit.get('status')} ({len(cf_audit.get('origin_candidates', []))} candidate(s))",
+                    "warning" if cf_audit.get("origin_candidates") else "info",
+                )
 
         if mode in ("wayback", "full") and not is_private:
             write(f"=== Wayback Machine URL Mining: {domain} ===")
@@ -898,16 +994,52 @@ class BugHunterApp(ctk.CTk):
 
         if mode in ("dns_records", "full"):
             write(f"=== DNS Records: {domain} ===")
-            records = get_dns_records(domain)
-            for rtype, values in records.items():
+            dns_records_data = get_dns_records(domain)
+            for rtype, values in dns_records_data.items():
                 if values:
-                    write(f"  {rtype}: {', '.join(values)}")
+                    if rtype in ("A", "AAAA"):
+                        tagged = [
+                            f"{v} [CF]" if is_cloudflare_ip(v) else f"{v} [DIRECT]"
+                            for v in values
+                        ]
+                        write(f"  {rtype}: {', '.join(tagged)}")
+                    else:
+                        write(f"  {rtype}: {', '.join(values)}")
             write("")
+
+            if not is_private:
+                rec_cf = analyze_dns_records_cloudflare(
+                    domain, records=dns_records_data, resolve_hosts=True
+                )
+                write(
+                    f"  [Cloudflare Record Audit] Fronting: "
+                    f"{'YES' if rec_cf.get('cloudflare_detected') else 'NO'}"
+                )
+                for sig in rec_cf.get("signals", []):
+                    write(f"    • {sig}")
+                for mx in rec_cf.get("mx_records", []):
+                    if mx.get("third_party_mail"):
+                        write(f"    MX {mx.get('priority', '')} {mx['host']} → [3rd-Party Mail SaaS]")
+                    else:
+                        mx_ips = ", ".join(mx.get("ips", [])) or "unresolved"
+                        tag = "[CF Proxied]" if mx.get("cloudflare_proxied") else "[DIRECT NON-CF]"
+                        write(f"    MX {mx.get('priority', '')} {mx['host']} → {mx_ips} {tag}")
+                exposed = rec_cf.get("exposed_records") or []
+                if exposed:
+                    write(f"  [Exposed Origin Clues in Records ({len(exposed)})]")
+                    for hit in exposed:
+                        write(
+                            f"    ⚠ [{hit['record']}] {', '.join(hit.get('ips', []))} — {hit.get('note', '')}"
+                        )
+                elif rec_cf.get("cloudflare_detected"):
+                    write("  ✓ No non-Cloudflare origin leaks found inside apex/MX/SPF records.")
+                write("")
 
         if mode in ("headers", "full"):
             write(f"=== HTTP Header Fingerprint: {url} ===")
             data = fingerprint_headers(url)
             if "error" not in data:
+                header_data = data.get("headers") or {}
                 self.last_security_headers = data.get("security_headers")
                 write(f"  Status: {data['status_code']}")
                 write(f"  Server: {data['server']}")
@@ -925,6 +1057,24 @@ class BugHunterApp(ctk.CTk):
                 write(f"  Error: {data['error']}")
             write("")
             self.terminal.log("Header fingerprinting complete", "success")
+
+        if mode in ("cloudflare", "full") and not is_private:
+            cf_audit = audit_cloudflare_origin_exposure(
+                domain,
+                dns_records=dns_records_data,
+                subdomains=dns_sub_results if mode == "full" else None,
+                crtsh_subdomains=crt_results if mode == "full" else None,
+                http_headers=header_data,
+                include_crtsh=(mode == "cloudflare"),
+                include_dns_subs=(mode == "cloudflare"),
+                include_headers=(header_data is None),
+            )
+            for line in self._format_cloudflare_audit(cf_audit):
+                write(line)
+            self.terminal.log(
+                f"Cloudflare origin audit: {cf_audit.get('status')} ({len(cf_audit.get('origin_candidates', []))} candidate(s))",
+                "warning" if cf_audit.get("origin_candidates") else "success",
+            )
 
         if mode in ("whois", "full") and not is_private:
             write(f"=== WHOIS: {domain} ===")
@@ -1878,3 +2028,10 @@ class BugHunterApp(ctk.CTk):
                         "warning",
                     ),
                 ))
+
+
+if __name__ == "__main__":
+    from db.database import init_db
+    init_db()
+    app = BugHunterApp()
+    app.mainloop()

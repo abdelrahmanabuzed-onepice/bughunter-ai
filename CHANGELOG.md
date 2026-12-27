@@ -2,6 +2,14 @@
 
 All notable changes to **BugHunter AI** are documented in this file.
 
+## [2.2.0] - 2026-12-27
+
+### Added
+- **129-Scenario Defensive & Edge-Case Catalog (`modules/scenario_catalog.py`, `--scenarios`)**: Structured Common, Uncommon, Rare, and Edge-Case security scenarios across Auth/OIDC/SAML/JWT/PKI, API Gateways/GraphQL/WebSockets, Cache Poisoning/Request Smuggling, Cloudflare/DNS/Takeovers, Injection/SSRF/mXSS, Business Logic/Concurrency, WordPress, and Mobile APIs, with stack-aware recommendations in HTML, Markdown, and JSON reports.
+- **Scope-to-Bug-Type Planner & Burp Config Builder (`modules/scope_planner.py`, `--plan-scope`)**: Generates prioritized Bug-Type Blueprints (`.md`/`.json`) and ready-to-import Burp Suite Project Options JSON (`burp_<program>.json`) with paid-scope separation, OOS exclusion regexes, static-asset history filters, and sanitized ROE Match-and-Replace headers.
+- **Passive Cloudflare Origin Exposure & Subdomain Takeover Recon**: Detects Cloudflare CDN fronting across A/AAAA/NS/CNAME/CF-RAY signals, correlates unproxied origin IP leaks across MX, SPF (`ip4`/`ip6`/`a`/`mx`), Certificate Transparency (`crt.sh`), and subdomains (with wildcard DNS filtering), and checks 15 dangling-CNAME cloud provider fingerprints.
+- **Authorized Bug Bounty ROE Pacing & Extended Defensive Checks**: Added `--max-rps` request pacing, repeatable `--header` ROE tags, unkeyed `X-Forwarded-Host` reflection auditing, JS SourceMap reference checks, redacted client-side secret/PEM detection, unsafe `postMessage` pattern checks, SPA HTML catch-all false-positive guards, and Recon Workbench button in `BugHunterSimple`.
+
 ## [2.1.0] - 2026-12-20
 
 ### Fixed

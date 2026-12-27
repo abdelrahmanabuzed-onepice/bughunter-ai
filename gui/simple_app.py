@@ -12,6 +12,7 @@ import threading
 import webbrowser
 import os
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -170,6 +171,12 @@ class BugHunterSimple(ctk.CTk):
             border_color=C["border"], border_width=1,
             command=self._open_settings, width=110
         ).pack(side="right", pady=15)
+        ctk.CTkButton(
+            inner_top, text="🔍  Recon Workbench", font=("Inter", 12),
+            fg_color=C["card"], hover_color=C["border"],
+            border_color=C["border"], border_width=1,
+            command=self._open_workbench, width=155
+        ).pack(side="right", padx=(0, 8), pady=15)
 
         # ─ Target Input Bar ─
         input_frame = ctk.CTkFrame(
@@ -1427,6 +1434,14 @@ class BugHunterSimple(ctk.CTk):
         threading.Thread(target=check, daemon=True).start()
 
     # ── Settings ───────────────────────────────────────────────────────────────
+
+    def _open_workbench(self):
+        main_py = os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py")
+        try:
+            subprocess.Popen([sys.executable, main_py, "--workbench"])
+            self.log("Launched Multi-Tab Recon Workbench.", "info")
+        except Exception as exc:
+            self.log(f"Unable to open Recon Workbench: {exc}", "error")
 
     def _open_settings(self):
         dlg = ctk.CTkToplevel(self)

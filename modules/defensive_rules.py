@@ -125,6 +125,14 @@ DEFENSIVE_RULES: dict[str, list[dict[str, str]]] = {
             "check": "Verify `Access-Control-Allow-Origin` does not combine `*` or `null` or arbitrary reflected origins with `Access-Control-Allow-Credentials: true`.",
             "remediation": "Match `Origin` strictly against an explicit allowlist of trusted origins.",
         },
+        {
+            "id": "ACC-04",
+            "title": "Lock Origin Server Firewall to Cloudflare Edge IPs",
+            "severity": "HIGH",
+            "owasp_cwe": "A05:2021 Security Misconfiguration / CWE-284",
+            "check": "Audit apex A/AAAA, MX, SPF TXT, and unproxied subdomains (direct, cpanel, mail, dev) for direct origin-IP disclosure behind Cloudflare CDN.",
+            "remediation": "Allowlist only official Cloudflare IP ranges (or use Cloudflare Tunnel / mTLS Authenticated Origin Pulls) on origin ports 80/443 and isolate mail/admin hosts from web origin IPs.",
+        },
     ],
     "dependency_hygiene": [
         {
@@ -228,3 +236,12 @@ def normalize_audit_vector(text: str, mode: str = "url_decode") -> str:
     if op == "base64_encode":
         return base64.b64encode(value.encode("utf-8")).decode("ascii")
     return value
+
+
+from modules.scenario_catalog import (  # noqa: E402,F401
+    SCENARIO_CATALOG,
+    get_all_scenarios,
+    get_scenario_stats,
+    search_scenarios,
+    suggest_scenarios_for_target,
+)

@@ -541,10 +541,15 @@ def discover_subdomains(domain: str, wordlist: list[str] | None = None,
 def probe_host(host: str, timeout: float = 6.0, verify_ssl: bool = True,
                ua: str = DEFAULT_UA) -> dict | None:
     """Check http/https (host may include :port), return live info dict or None."""
-    headers = {"User-Agent": ua}
+    from modules.scanner.scanner import apply_roe_throttle, get_headers
+
+    headers = get_headers()
+    if ua:
+        headers["User-Agent"] = ua
     for scheme in ("https", "http"):
         url = f"{scheme}://{host}"
         try:
+            apply_roe_throttle()
             r = requests.get(url, headers=headers, timeout=timeout,
                              verify=verify_ssl, allow_redirects=True)
             title = ""
@@ -620,7 +625,13 @@ class Crawler:
             self.visited.add(norm)
 
             try:
-                r = requests.get(url, headers={"User-Agent": self.ua},
+                from modules.scanner.scanner import apply_roe_throttle, get_headers
+
+                req_hdrs = get_headers()
+                if self.ua:
+                    req_hdrs["User-Agent"] = self.ua
+                apply_roe_throttle()
+                r = requests.get(url, headers=req_hdrs,
                                  timeout=self.timeout, verify=self.verify_ssl,
                                  allow_redirects=True)
             except requests.RequestException as e:
@@ -716,17 +727,31 @@ class XSSFinder:
         self.findings: list[dict] = []
 
     # ---- low-level ----
+    def _build_req_headers(self) -> dict[str, str]:
+        from modules.scanner.scanner import get_headers
+
+        hdrs = get_headers()
+        if self.ua:
+            hdrs["User-Agent"] = self.ua
+        return hdrs
+
     def _get(self, url: str) -> requests.Response | None:
+        from modules.scanner.scanner import apply_roe_throttle
+
         try:
-            return requests.get(url, headers={"User-Agent": self.ua},
+            apply_roe_throttle()
+            return requests.get(url, headers=self._build_req_headers(),
                                 timeout=self.timeout, verify=self.verify_ssl,
                                 allow_redirects=False)
         except requests.RequestException:
             return None
 
     def _post(self, url: str, data: dict) -> requests.Response | None:
+        from modules.scanner.scanner import apply_roe_throttle
+
         try:
-            return requests.post(url, data=data, headers={"User-Agent": self.ua},
+            apply_roe_throttle()
+            return requests.post(url, data=data, headers=self._build_req_headers(),
                                  timeout=self.timeout, verify=self.verify_ssl,
                                  allow_redirects=False)
         except requests.RequestException:

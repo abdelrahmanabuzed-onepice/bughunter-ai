@@ -15,6 +15,8 @@ import ipaddress
 import os
 import re
 import sys
+import threading
+import time
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import requests
@@ -44,14 +46,22 @@ REDIRECT_PARAM_KEYWORDS = (
 
 COMMON_AUDIT_PATHS = [
     ".well-known/security.txt",
+    ".well-known/openid-configuration",
+    ".well-known/jwks.json",
     "robots.txt",
     "sitemap.xml",
     ".git/HEAD",
     ".env",
+    ".DS_Store",
     "swagger.json",
     "openapi.json",
+    "v2/api-docs",
+    "v3/api-docs",
+    "graphql",
     "actuator/health",
     "server-status",
+    "wp-json/wp/v2/users",
+    "xmlrpc.php",
     "admin/",
     "login",
 ]
@@ -96,6 +106,35 @@ _DOM_SOURCE_RE = re.compile(
 _DOM_SINK_RE = re.compile(
     r"\.(?:innerHTML|outerHTML)\s*=|\.(?:insertAdjacentHTML|createContextualFragment)\s*\(|\bdocument\.(?:write|writeln)\s*\(|\b(?:eval|Function)\s*\("
 )
+_SOURCE_MAP_RE = re.compile(r"//[#@]\s*sourceMappingURL=([^\s'\"<>]+)", re.IGNORECASE)
+_PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----")
+_POSTMESSAGE_WILDCARD_RE = re.compile(r"\.postMessage\s*\([^)]*,\s*['\"]\*['\"]\s*\)")
+_POSTMESSAGE_LISTENER_RE = re.compile(r"addEventListener\s*\(\s*['\"]message['\"]")
+
+_ROE_RATE_LOCK = threading.Lock()
+_LAST_ROE_REQUEST_TS = 0.0
+
+
+def apply_roe_throttle(max_rps: float | None = None) -> None:
+    """Enforce polite requests-per-second pacing when Bug Bounty ROE max_rps is configured."""
+    global _LAST_ROE_REQUEST_TS
+    raw = config.get("max_rps", 0.0) if max_rps is None else max_rps
+    if isinstance(raw, bool):
+        return
+    try:
+        rps = float(raw)
+    except (TypeError, ValueError):
+        return
+    if rps <= 0:
+        return
+    min_interval = 1.0 / rps
+    with _ROE_RATE_LOCK:
+        now = time.monotonic()
+        wait = (_LAST_ROE_REQUEST_TS + min_interval) - now
+        if wait > 0:
+            time.sleep(wait)
+            now = time.monotonic()
+        _LAST_ROE_REQUEST_TS = now
 
 
 def get_headers() -> dict[str, str]:
@@ -155,7 +194,9 @@ def _classify_exposed_path(path: str, full_url: str, status: int, body: str) -> 
                     "evidence": "Exposed environment configuration file (`.env` contains key=value entries).",
                     "cvss": 7.5,
                 }
-        if norm_path.endswith("server-status") and body.strip():
+        if norm_path.endswith("server-status") and any(
+            m in lower_body for m in ("apache server status", "server uptime:", "total accesses:", "scoreboard:")
+        ):
             return {
                 "type": "Sensitive File Exposure",
                 "severity": "HIGH",
@@ -165,16 +206,103 @@ def _classify_exposed_path(path: str, full_url: str, status: int, body: str) -> 
                 "evidence": "Server diagnostic status endpoint (`server-status`) is publicly accessible.",
                 "cvss": 7.5,
             }
-        if any(norm_path == p or norm_path.endswith(f"/{p}") for p in _API_OR_HEALTH_PATHS):
+        if norm_path.endswith(".ds_store") and "bud1" in lower_body[:32]:
             return {
                 "type": "Sensitive File Exposure",
+                "severity": "MEDIUM",
+                "url": full_url,
+                "parameter": "",
+                "payload": path,
+                "evidence": "Exposed macOS `.DS_Store` directory index metadata (`Bud1` signature).",
+                "cvss": 5.3,
+            }
+        if any(norm_path == p or norm_path.endswith(f"/{p}") for p in ("v2/api-docs", "v3/api-docs")):
+            if "<html" not in lower_body and ('"openapi"' in lower_body or '"swagger"' in lower_body):
+                return {
+                    "type": "Sensitive File Exposure",
+                    "severity": "LOW",
+                    "url": full_url,
+                    "parameter": "",
+                    "payload": path,
+                    "evidence": f"Publicly accessible OpenAPI/Swagger specification (`{norm_path}`).",
+                    "cvss": 3.1,
+                }
+        if norm_path.endswith(".well-known/openid-configuration") and '"issuer"' in lower_body and '"authorization_endpoint"' in lower_body:
+            extra = " (includes registration_endpoint)" if '"registration_endpoint"' in lower_body else ""
+            return {
+                "type": "OIDC / JWKS Metadata Exposed",
+                "severity": "INFO",
+                "url": full_url,
+                "parameter": "",
+                "payload": path,
+                "evidence": f"Public OpenID Connect discovery metadata observed{extra}.",
+                "cvss": 0.0,
+            }
+        if norm_path.endswith(".well-known/jwks.json") and '"keys"' in lower_body:
+            return {
+                "type": "OIDC / JWKS Metadata Exposed",
+                "severity": "INFO",
+                "url": full_url,
+                "parameter": "",
+                "payload": path,
+                "evidence": "Public JWKS key set endpoint exposed.",
+                "cvss": 0.0,
+            }
+        if norm_path == "graphql" or norm_path.endswith("/graphql"):
+            if "graphiql" in lower_body or (
+                "<html" not in lower_body and any(tok in lower_body for tok in ('"__schema"', "must provide query string", '"errors"'))
+            ):
+                return {
+                    "type": "GraphQL Endpoint Exposed",
+                    "severity": "LOW",
+                    "url": full_url,
+                    "parameter": "",
+                    "payload": path,
+                    "evidence": "GraphQL endpoint responded with API/GraphiQL markers; verify introspection and complexity caps.",
+                    "cvss": 3.1,
+                }
+        if norm_path.endswith("wp-json/wp/v2/users") and '"slug"' in lower_body and '"id"' in lower_body:
+            return {
+                "type": "WordPress User Enumeration",
                 "severity": "LOW",
                 "url": full_url,
                 "parameter": "",
                 "payload": path,
-                "evidence": f"Publicly accessible API specification or health endpoint (`{norm_path}`).",
-                "cvss": 3.1,
+                "evidence": "WordPress REST `/wp-json/wp/v2/users` endpoint exposes account slugs.",
+                "cvss": 3.5,
             }
+        if norm_path.endswith("xmlrpc.php") and "xml-rpc server accepts post requests only" in lower_body:
+            return {
+                "type": "WordPress XML-RPC Enabled",
+                "severity": "LOW",
+                "url": full_url,
+                "parameter": "",
+                "payload": path,
+                "evidence": "WordPress `xmlrpc.php` interface is enabled (`system.multicall` / pingback surface).",
+                "cvss": 3.5,
+            }
+        if norm_path in ("swagger.json", "openapi.json") or norm_path.endswith(("/swagger.json", "/openapi.json")):
+            if "<html" not in lower_body and ('"openapi"' in lower_body or '"swagger"' in lower_body or '"paths"' in lower_body):
+                return {
+                    "type": "Sensitive File Exposure",
+                    "severity": "LOW",
+                    "url": full_url,
+                    "parameter": "",
+                    "payload": path,
+                    "evidence": f"Publicly accessible OpenAPI/Swagger specification (`{norm_path}`).",
+                    "cvss": 3.1,
+                }
+        if norm_path == "actuator/health" or norm_path.endswith("/actuator/health"):
+            if "<html" not in lower_body and '"status"' in lower_body:
+                return {
+                    "type": "Sensitive File Exposure",
+                    "severity": "LOW",
+                    "url": full_url,
+                    "parameter": "",
+                    "payload": path,
+                    "evidence": "Publicly accessible Spring Actuator health endpoint (`actuator/health`).",
+                    "cvss": 3.1,
+                }
     elif status == 403 and any(k in norm_path for k in ("admin", "panel", "dashboard")):
         return {
             "type": "Restricted Admin Interface",
@@ -196,13 +324,13 @@ def audit_exposed_paths(
 ) -> list[dict]:
     """Audit common defensive misconfiguration paths without destructive fuzzing."""
     norm_base = _normalize_base_url(base_url)
-    paths = list(COMMON_AUDIT_PATHS) + list(extra_paths or [])
+    paths = list(dict.fromkeys(str(p).lstrip("/") for p in (list(COMMON_AUDIT_PATHS) + list(extra_paths or [])) if str(p).strip()))
     findings: list[dict] = []
 
-    for raw_path in paths:
-        rel = str(raw_path).lstrip("/")
+    for rel in paths:
         url = f"{norm_base}/{rel}"
         try:
+            apply_roe_throttle()
             resp = requests.get(
                 url,
                 headers=get_headers(),
@@ -233,6 +361,7 @@ def dir_fuzz(
         rel = str(raw_path).lstrip("/")
         url = f"{norm_base}/{rel}"
         try:
+            apply_roe_throttle()
             resp = requests.get(
                 url,
                 headers=get_headers(),
@@ -266,6 +395,7 @@ def audit_http_methods(base_url: str, callback=None) -> list[dict]:
     flagged = False
 
     try:
+        apply_roe_throttle()
         resp = requests.options(
             norm_base,
             headers=get_headers(),
@@ -296,6 +426,7 @@ def audit_http_methods(base_url: str, callback=None) -> list[dict]:
 
     if not flagged:
         try:
+            apply_roe_throttle()
             trace_resp = requests.request(
                 "TRACE",
                 norm_base,
@@ -393,7 +524,7 @@ _SECRET_KV_RE = re.compile(
     r"(?!\[REDACTED\b|(?:bearer|basic|token|apikey|api-key)\s+\[REDACTED\b)([^\s&,;'\}\]\")]+)"
 )
 _TOKEN_RE = re.compile(
-    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|"
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|gsk_[A-Za-z0-9_-]{12,}|"
     r"pplx-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|"
     r"AQ\.[A-Za-z0-9_-]{12,}|SG\.(?:[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})|hf_[A-Za-z0-9_-]{12,}|"
     r"gh[pousr]_[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
@@ -483,6 +614,7 @@ def audit_error_disclosure(url: str, params: dict, callback=None) -> list[dict]:
     baseline_status: int | None = None
     baseline_body = ""
     try:
+        apply_roe_throttle()
         base_resp = requests.get(
             url,
             params=params,
@@ -503,6 +635,7 @@ def audit_error_disclosure(url: str, params: dict, callback=None) -> list[dict]:
                 break
             test_params = {**params, param: boundary}
             try:
+                apply_roe_throttle()
                 resp = requests.get(
                     url,
                     params=test_params,
@@ -654,6 +787,7 @@ def audit_redirect_validation(url: str, params: dict, callback=None) -> list[dic
     for param in redirect_params:
         test_params = {**params, param: SAFE_REDIRECT_TARGET}
         try:
+            apply_roe_throttle()
             resp = requests.get(
                 url,
                 params=test_params,
@@ -798,6 +932,130 @@ def audit_security_rules(
 
     # 5. Passive client-side DOM source+sink taint pattern audit
     findings.extend(audit_dom_sinks(url, text, callback=callback))
+
+    # 6. Exposed Source Map references (body directive or HTTP header)
+    header_map = (hdrs.get("sourcemap") or hdrs.get("x-sourcemap") or "").strip()
+    body_map_match = _SOURCE_MAP_RE.search(text)
+    map_ref = header_map or (body_map_match.group(1).strip() if body_map_match else "")
+    if map_ref and not map_ref.lower().startswith("data:"):
+        snippet_raw = f"SourceMap: {header_map}" if header_map else body_map_match.group(0)
+        _emit(
+            {
+                "type": "Exposed Source Map Reference",
+                "severity": "LOW",
+                "url": safe_url,
+                "parameter": "",
+                "payload": "",
+                "evidence": f"Response advertises JS source map `{_scrub_public_ips(map_ref)}`, potentially exposing unminified source routes.",
+                "verification_status": "Passive Observation (SourceMap Header/Comment)",
+                "evidence_snippet": _scrub_public_ips(snippet_raw),
+                "cvss": 3.1,
+            },
+            findings,
+            callback,
+        )
+
+    # 7. Client-side credential/key patterns in baseline response (strictly redacted)
+    pem_match = _PEM_PRIVATE_KEY_RE.search(text)
+    tok_match = _TOKEN_RE.search(text)
+    if pem_match or tok_match:
+        if pem_match:
+            kind_label = "PEM Private Key header"
+            snippet = f"Matched private key marker `{pem_match.group(0)}` (key body omitted)"
+        else:
+            kind_label = "API Token/Key pattern"
+            snippet = _build_evidence_snippet(text, tok_match.group(0))
+        _emit(
+            {
+                "type": "Client-Side Secret Exposure",
+                "severity": "HIGH",
+                "url": safe_url,
+                "parameter": "",
+                "payload": "",
+                "evidence": f"Client-accessible response contains potential {kind_label}; rotate and remove from public bundles.",
+                "verification_status": "Passive Observation (Secret Pattern Matched)",
+                "evidence_snippet": snippet,
+                "cvss": 7.5,
+            },
+            findings,
+            callback,
+        )
+
+    # 8. Insecure postMessage origin/wildcard patterns in inline scripts
+    for match in _SCRIPT_BLOCK_RE.finditer(text):
+        script_code = match.group(1) or ""
+        has_wildcard_post = bool(_POSTMESSAGE_WILDCARD_RE.search(script_code))
+        has_unchecked_listener = bool(
+            _POSTMESSAGE_LISTENER_RE.search(script_code) and ".origin" not in script_code
+        )
+        if has_wildcard_post or has_unchecked_listener:
+            reason = (
+                "wildcard targetOrigin '*'"
+                if has_wildcard_post
+                else "message listener missing event.origin validation"
+            )
+            _emit(
+                {
+                    "type": "Insecure postMessage Pattern",
+                    "severity": "MEDIUM",
+                    "url": safe_url,
+                    "parameter": "",
+                    "payload": "",
+                    "evidence": f"Inline script uses cross-window postMessage with {reason}.",
+                    "verification_status": "Passive Observation (DOM Script Audit)",
+                    "evidence_snippet": "postMessage pattern flagged without origin enforcement",
+                    "cvss": 5.4,
+                },
+                findings,
+                callback,
+            )
+            break
+
+    return findings
+
+
+def audit_reverse_proxy_headers(base_url: str, callback=None) -> list[dict]:
+    """Send one benign RFC 2606 X-Forwarded-Host header probe to detect unkeyed host reflection."""
+    norm_base = _normalize_base_url(base_url)
+    findings: list[dict] = []
+    probe_host = "example.invalid"
+    headers = get_headers()
+    headers["X-Forwarded-Host"] = probe_host
+
+    try:
+        apply_roe_throttle()
+        resp = requests.get(
+            norm_base,
+            headers=headers,
+            timeout=_timeout(),
+            verify=_verify_ssl(),
+            allow_redirects=False,
+        )
+        loc = str((getattr(resp, "headers", {}) or {}).get("Location", "") or "")
+        body = str(getattr(resp, "text", "") or "")
+        reflected_in_loc = probe_host in loc.lower()
+        reflected_in_body = probe_host in body.lower()
+        if reflected_in_loc or reflected_in_body:
+            where = "Location redirect header" if reflected_in_loc else "HTML/response body"
+            snippet = f"Location: {_scrub_public_ips(loc)}" if reflected_in_loc else _build_evidence_snippet(body, probe_host)
+            _emit(
+                {
+                    "type": "Host Header / Cache Poisoning Reflection",
+                    "severity": "MEDIUM",
+                    "url": _scrub_public_ips(norm_base),
+                    "parameter": "X-Forwarded-Host",
+                    "payload": probe_host,
+                    "evidence": f"Unvalidated X-Forwarded-Host (`{probe_host}`) reflected in {where}; verify cache keying and canonical base URL.",
+                    "verification_status": "Confirmed (X-Forwarded-Host Reflection)",
+                    "evidence_snippet": snippet,
+                    "cvss": 5.4,
+                },
+                findings,
+                callback,
+            )
+    except Exception:
+        pass
+
     return findings
 
 

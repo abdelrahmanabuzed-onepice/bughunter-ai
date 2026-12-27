@@ -213,6 +213,8 @@ class HuntPipeline:
             )
 
         # 1. DNS + crt.sh subdomains
+        crt_subs: list[dict] = []
+        dns_subs: list[dict] = []
         self.on_log("Enumerating subdomains (DNS" + ("" if is_private else " + crt.sh") + ")...", "info")
         try:
             from modules.recon.recon import enumerate_subdomains_crtsh, enumerate_subdomains_dns
@@ -226,12 +228,37 @@ class HuntPipeline:
             self.subdomains = list(all_subs)
             recon_data["subdomains"] = self.subdomains
             self.on_log(f"Found {len(self.subdomains)} subdomains", "success")
+
+            if not is_private and self.subdomains:
+                try:
+                    from modules.recon.recon import check_subdomain_takeover
+                    takeovers = check_subdomain_takeover(self.subdomains)
+                    recon_data["subdomain_takeovers"] = takeovers
+                    for tk_hit in takeovers:
+                        sev = "HIGH" if tk_hit.get("confidence") == "HIGH" else "MEDIUM"
+                        self._make_finding(
+                            vuln_type="Subdomain Takeover Candidate",
+                            severity=sev,
+                            title=f"Subdomain Takeover Candidate ({tk_hit.get('subdomain', '')} -> {tk_hit.get('provider', '')})",
+                            description=tk_hit.get("evidence", "Dangling CNAME detected."),
+                            url=f"https://{tk_hit.get('subdomain', '')}",
+                            verification_status=(
+                                "Confirmed (Unclaimed Provider Fingerprint)"
+                                if tk_hit.get("fingerprint")
+                                else "Potential (Dangling CNAME NXDOMAIN)"
+                            ),
+                            evidence_snippet=f"CNAME: {tk_hit.get('cname', '')} | Provider: {tk_hit.get('provider', '')}",
+                            cvss=7.5 if sev == "HIGH" else 5.3,
+                        )
+                except Exception as tk_err:
+                    self.on_log(f"Subdomain takeover check error: {tk_err}", "warning")
         except Exception as e:
             self.on_log(f"Subdomain enum error: {e}", "warning")
 
         # 2. HTTP Header fingerprint (defer header/cookie findings until posture_audit runs)
         pending_missing_hdrs: list[str] = []
         pending_cookies: list[dict] = []
+        header_map: dict = {}
         self.on_log("Fingerprinting headers and tech stack...", "info")
         try:
             from modules.recon.recon import fingerprint_headers
@@ -241,7 +268,8 @@ class HuntPipeline:
                 hfp = fingerprint_headers(self.target_url)
             if "error" not in hfp:
                 self.tech_stack = hfp.get("tech_stack", [])
-                self._baseline_headers = hfp.get("headers", {}) or {}
+                header_map = hfp.get("headers", {}) or {}
+                self._baseline_headers = header_map
                 recon_data["headers"] = hfp
                 recon_data["tech_stack"] = self.tech_stack
                 sec_hdrs = hfp.get("security_headers", {})
@@ -266,7 +294,8 @@ class HuntPipeline:
         except Exception as e:
             self.on_log(f"Header fingerprint error: {e}", "warning")
 
-        # 3. DNS Records
+        # 3. DNS Records & Cloudflare Origin Exposure Audit
+        dns_records: dict = {}
         self.on_log("Fetching DNS records...", "info")
         try:
             from modules.recon.recon import get_dns_records
@@ -274,6 +303,51 @@ class HuntPipeline:
             recon_data["dns_records"] = dns_records
         except Exception as e:
             self.on_log(f"DNS records error: {e}", "warning")
+
+        if not is_private:
+            try:
+                from modules.recon.recon import audit_cloudflare_origin_exposure
+                cf_audit = audit_cloudflare_origin_exposure(
+                    self.hostname,
+                    dns_records=dns_records,
+                    subdomains=dns_subs,
+                    crtsh_subdomains=crt_subs,
+                    http_headers=header_map,
+                    include_crtsh=False,
+                    include_dns_subs=False,
+                    include_headers=False,
+                )
+                recon_data["cloudflare_origin_audit"] = cf_audit
+                if cf_audit.get("cloudflare_detected"):
+                    cands = cf_audit.get("origin_candidates") or []
+                    self.on_log(
+                        f"Cloudflare audit: {cf_audit.get('status')} ({len(cands)} potential unproxied origin source(s))",
+                        "warning" if cands else "success",
+                    )
+                    if cands:
+                        has_high = any(c.get("confidence") == "HIGH" for c in cands)
+                        hosts_preview = ", ".join(
+                            dict.fromkeys(h for c in cands for h in c.get("hostnames", []))
+                        ) or self.hostname
+                        sources_preview = ", ".join(
+                            dict.fromkeys(s for c in cands for s in c.get("sources", []))
+                        )
+                        self._make_finding(
+                            vuln_type="Cloudflare Origin IP Exposure",
+                            severity="HIGH" if has_high else "MEDIUM",
+                            title=f"Cloudflare Origin Exposure ({len(cands)} unproxied DNS/subdomain candidate(s))",
+                            description=(
+                                f"Domain uses Cloudflare fronting, but passive DNS/MX/SPF/subdomain lookups "
+                                f"revealed {len(cands)} non-Cloudflare origin candidate(s) via [{sources_preview}] "
+                                f"for host(s): {hosts_preview}. Restrict origin firewall ingress to Cloudflare IPs only."
+                            ),
+                            url=self.target_url,
+                            verification_status="Passive Observation (DNS/Subdomain/Record Audit)",
+                            evidence_snippet=f"Sources: {sources_preview} | Hosts: {hosts_preview}",
+                            cvss=7.5 if has_high else 5.3,
+                        )
+            except Exception as e:
+                self.on_log(f"Cloudflare origin audit error: {e}", "warning")
 
         # 4. Wayback Machine URLs (public targets only)
         if not is_private:
@@ -527,6 +601,7 @@ class HuntPipeline:
         from modules.scanner.scanner import (
             audit_exposed_paths,
             audit_http_methods,
+            audit_reverse_proxy_headers,
             audit_security_rules,
             audit_error_disclosure,
             audit_input_reflection,
@@ -577,6 +652,15 @@ class HuntPipeline:
             )
         except Exception as e:
             self.on_log(f"HTTP method audit error: {e}", "warning")
+
+        # 2b. Unkeyed reverse proxy / X-Forwarded-Host reflection
+        try:
+            audit_reverse_proxy_headers(
+                self.base_url,
+                callback=lambda f: _record_scan_finding(f),
+            )
+        except Exception as e:
+            self.on_log(f"Reverse-proxy header audit error: {e}", "warning")
 
         # 3. Baseline defensive rules (directory listing, error traces, cache-control, outdated banners)
         try:
@@ -744,12 +828,20 @@ Based on this defensive assessment, please:
                     html_assets=self.posture_report.get("html_assets"),
                 )
 
+            from modules.scenario_catalog import suggest_scenarios_for_target
+            recommended_scenarios = suggest_scenarios_for_target(
+                self.tech_stack, vuln_findings, limit=12
+            )
+            if isinstance(self.posture_report, dict):
+                self.posture_report["recommended_scenarios"] = recommended_scenarios
+
             # Save Markdown
             md = generate_markdown(
                 vuln_findings,
                 self.target_url,
                 security_headers=self.security_headers,
                 posture_report=self.posture_report,
+                scenarios=recommended_scenarios,
             )
             if ai_analysis:
                 md += f"\n\n---\n\n## 🤖 AI Defensive Remediation Analysis\n\n{ai_analysis}\n"
@@ -762,6 +854,7 @@ Based on this defensive assessment, please:
                 self.target_url,
                 security_headers=self.security_headers,
                 posture_report=self.posture_report,
+                scenarios=recommended_scenarios,
             )
             html_path = os.path.join(self.out_dir, "report.html")
             self._save_text("report.html", html)
@@ -773,6 +866,7 @@ Based on this defensive assessment, please:
                 self.target_url,
                 security_headers=self.security_headers,
                 posture_report=self.posture_report,
+                scenarios=recommended_scenarios,
             )
             self._save_json("report.json", json_report)
             json_path = os.path.join(self.out_dir, "report.json")

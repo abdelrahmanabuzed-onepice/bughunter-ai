@@ -13,7 +13,7 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 
 def _configure_windows_stdio():
@@ -147,6 +147,106 @@ def run_xss_cli(args):
         print(f"  {k.upper()}: {v}")
 
 
+def _apply_cli_roe_overrides(args) -> None:
+    """Apply optional --header and --max-rps overrides to runtime config safely (in-memory only)."""
+    from config import config as app_config
+
+    if getattr(args, "header", None):
+        merged = dict(app_config.get("custom_headers") or {})
+        for raw_hdr in args.header:
+            if ":" not in raw_hdr or any(ord(c) < 32 or ord(c) == 127 for c in raw_hdr):
+                print(f"[!] Invalid --header format (expected 'Name: Value'): {raw_hdr!r}")
+                sys.exit(1)
+            k, v = raw_hdr.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            if not k:
+                print(f"[!] Empty header name in --header: {raw_hdr!r}")
+                sys.exit(1)
+            merged[k] = v
+        app_config["custom_headers"] = merged
+
+    if getattr(args, "max_rps", None) is not None:
+        try:
+            rps = float(args.max_rps)
+        except (TypeError, ValueError):
+            print("[!] --max-rps must be a valid number")
+            sys.exit(1)
+        app_config["max_rps"] = max(0.0, min(100.0, rps))
+
+
+def _print_scenarios(filter_arg: str) -> None:
+    from modules.scenario_catalog import get_scenario_stats, search_scenarios
+
+    stats = get_scenario_stats()
+    q = "" if (not filter_arg or filter_arg.lower() == "all") else filter_arg.strip()
+    items = search_scenarios(query=q)
+    if not items and q:
+        items = search_scenarios(rarity=q) or search_scenarios(category=q) or search_scenarios(tech=q)
+    print(
+        f"[Scenario Catalog] Total={stats['total']} | Auto={stats['auto_covered']} | "
+        f"Manual Playbooks={stats['manual_playbooks']} | Shown={len(items)}"
+    )
+    for sc in items:
+        auto_mark = f" [AUTO:{sc['auto_check']}]" if sc.get("auto_check") else ""
+        print(f"  {sc['id']} ({sc['rarity'].upper()}) [{sc['category']}]{auto_mark}: {sc['title']}")
+        print(f"      Signal: {sc['signal']}")
+
+
+def run_plan_scope_cli(args) -> None:
+    """Generate Scope-to-Bug-Type blueprint (MD + JSON) and Burp Suite Project Options JSON."""
+    import json
+    from pathlib import Path
+    from config import config as app_config
+    from modules.scope_planner import (
+        build_burp_project_config,
+        load_scope_spec,
+        map_scope_to_bug_matrix,
+        render_scope_plan_markdown,
+    )
+
+    spec = load_scope_spec(args.plan_scope)
+    program = str(args.program or spec.get("program") or "target").strip()
+    safe_prog = re.sub(r"[^a-zA-Z0-9._-]+", "_", program).strip("_") or "target"
+
+    roe_headers = dict(spec.get("roe_headers") or {})
+    roe_headers.update(dict(app_config.get("custom_headers") or {}))
+
+    excluded = list(spec.get("excluded_vuln_types") or [])
+    if args.exclude_vuln:
+        excluded.extend(x.strip() for x in args.exclude_vuln.split(",") if x.strip())
+
+    plan = map_scope_to_bug_matrix(
+        program_name=program,
+        in_scope=spec.get("in_scope") or [],
+        out_of_scope=spec.get("out_of_scope") or [],
+        excluded_vuln_types=excluded,
+        program_hints=spec.get("program_hints") or [program],
+        roe_headers=roe_headers,
+        rate_limit=str(spec.get("rate_limit") or ""),
+    )
+    burp_cfg = build_burp_project_config(plan)
+    md_text = render_scope_plan_markdown(plan)
+
+    out_dir = Path(args.out or os.path.join(os.path.dirname(__file__), "reports", f"scope_{safe_prog}"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md_path = out_dir / f"scope_plan_{safe_prog}.md"
+    json_path = out_dir / f"scope_plan_{safe_prog}.json"
+    burp_path = Path(args.burp_out) if args.burp_out else (out_dir / f"burp_{safe_prog}.json")
+    burp_path.parent.mkdir(parents=True, exist_ok=True)
+
+    md_path.write_text(md_text, encoding="utf-8")
+    json_path.write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
+    burp_path.write_text(json.dumps(burp_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    print(f"[Scope Planner] Program: {program} | In-Scope: {plan['total_in_scope']} (Paid: {plan['total_paid_in_scope']})")
+    print(f"  Blueprint MD : {md_path}")
+    print(f"  Blueprint JSON: {json_path}")
+    print(f"  Burp Config  : {burp_path}")
+    for g in plan["bug_type_groups"]:
+        print(f"  - [{g['priority']}] {g['label']} -> {len(g['assets'])} assets, {len(g['expected_bug_types'])} bug types")
+
+
 def run_cli(args):
     from modules.pipeline import HuntPipeline
 
@@ -215,6 +315,52 @@ def main():
         "--out",
         help="Custom output directory for assessment reports and session database",
     )
+    parser.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        metavar="NAME:VALUE",
+        help="Custom HTTP header for authorized Bug Bounty ROE (repeatable, e.g. 'X-Bug-Bounty: h1-user')",
+    )
+    parser.add_argument(
+        "--max-rps",
+        type=float,
+        default=None,
+        metavar="RPS",
+        help="Max HTTP requests per second for Bug Bounty ROE pacing (e.g. 2.0)",
+    )
+    parser.add_argument(
+        "--scenarios",
+        nargs="?",
+        const="all",
+        default=None,
+        metavar="FILTER",
+        help="List or search defensive & edge-case scenarios by keyword, rarity, category, or tech",
+    )
+    parser.add_argument(
+        "--plan-scope",
+        default=None,
+        metavar="SPEC_OR_ASSETS",
+        help="Generate Scope-to-Bug-Type blueprint & Burp config from JSON file or comma-separated assets",
+    )
+    parser.add_argument(
+        "--program",
+        default=None,
+        metavar="NAME",
+        help="Program name/handle used by --plan-scope",
+    )
+    parser.add_argument(
+        "--exclude-vuln",
+        default="",
+        metavar="TYPES",
+        help="Comma-separated policy-excluded bug types for --plan-scope (e.g. 'xss,headers,clickjacking')",
+    )
+    parser.add_argument(
+        "--burp-out",
+        default=None,
+        metavar="PATH",
+        help="Optional output path for generated Burp Suite Project Options JSON",
+    )
 
     # ── XSS Hunter bot mode ──
     parser.add_argument(
@@ -250,6 +396,16 @@ def main():
                              "beacon fired + verified on CRITICAL findings)")
     args = parser.parse_args()
 
+    if args.scenarios is not None:
+        _print_scenarios(args.scenarios)
+        return
+
+    _apply_cli_roe_overrides(args)
+
+    if args.plan_scope:
+        run_plan_scope_cli(args)
+        return
+
     if args.xss or args.xss_file:
         run_xss_cli(args)
         return
@@ -258,8 +414,10 @@ def main():
         run_cli(args)
         return
 
-    print("BugHunter AI v2.0 -- Starting Defensive Auditing Workstation...")
+    print(f"BugHunter AI v{__version__} -- Starting {'Full Multi-Tab Recon Workbench' if args.workbench else 'Defensive Auditing Workstation'}...")
     try:
+        from db.database import init_db
+        init_db()
         if args.workbench:
             from gui.app import BugHunterApp
             app = BugHunterApp()

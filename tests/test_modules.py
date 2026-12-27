@@ -799,6 +799,7 @@ def _patch_defensive_pipeline_deps(monkeypatch, *, posture_fn=None, scan_mocks=N
     defaults = {
         "audit_exposed_paths": lambda u, callback=None, extra_paths=None: [],
         "audit_http_methods": lambda u, callback=None: [],
+        "audit_reverse_proxy_headers": lambda u, callback=None: [],
         "audit_security_rules": lambda u, headers, body="", callback=None: [],
         "audit_error_disclosure": lambda *a, **kw: [],
         "audit_input_reflection": lambda *a, **kw: [],

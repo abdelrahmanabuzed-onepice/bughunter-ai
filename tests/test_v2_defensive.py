@@ -425,6 +425,7 @@ def test_private_target_privacy_guard_blocks_external_osint_and_free_apis(tmp_pa
     monkeypatch.setattr(free_apis, "run_free_intel_apis", lambda d, cfg: external_calls.append("free_apis") or {})
     monkeypatch.setattr(scanner, "audit_exposed_paths", lambda *a, **kw: [])
     monkeypatch.setattr(scanner, "audit_http_methods", lambda *a, **kw: [])
+    monkeypatch.setattr(scanner, "audit_reverse_proxy_headers", lambda *a, **kw: [])
     monkeypatch.setattr(scanner, "audit_security_rules", lambda *a, **kw: [])
     monkeypatch.setattr(scanner, "audit_error_disclosure", lambda *a, **kw: [])
     monkeypatch.setattr(scanner, "audit_input_reflection", lambda *a, **kw: [])

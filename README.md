@@ -7,7 +7,7 @@
 [![Database](https://img.shields.io/badge/Storage-SQLite3-lightgrey.svg)](https://sqlite.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**BugHunter AI v2.1** is a security posture auditing and authorized-testing workstation built for defensive posture reviews, CVE/CISA KEV correlation, configuration hardening, and isolated XSS verification against authorized targets (`--xss` mode). It combines passive reconnaissance, TLS/HTTP/email/HTML posture scoring, NVD CVE & CISA KEV correlation, non-destructive defensive checks, optional active XSS verification against authorized scope, and **local, air-gapped LLMs via Ollama** (with optional Gemini/OpenAI fallback) to produce doctor-ready HTML, Markdown, JSON, and SARIF reports.
+**BugHunter AI v2.2.0** is a security posture auditing and authorized-testing workstation built for defensive posture reviews, Bug Bounty scope triage, CVE/CISA KEV correlation, configuration hardening, and isolated XSS verification against authorized targets (`--xss` mode). It combines passive reconnaissance, Cloudflare origin-exposure & dangling-CNAME auditing, TLS/HTTP/email/HTML posture scoring, a **129-scenario defensive & edge-case catalog**, scope-to-Burp config planning, NVD CVE & CISA KEV correlation, non-destructive defensive checks, and **local, air-gapped LLMs via Ollama** (with optional Gemini/OpenAI fallback) to produce doctor-ready HTML, Markdown, JSON, and SARIF reports.
 
 ---
 
@@ -17,8 +17,12 @@
   - Uses local LLMs (e.g., `qwen2.5:7b`) via **Ollama** (`http://localhost:11434`) to prioritize findings into Immediate, Short-Term, and Hardening tiers and draft plain-English executive summaries without sending target data to external cloud APIs (unless Gemini/OpenAI is explicitly configured).
 - **🛡️ Defensive Security Posture Auditing (v2.0)**:
   - Audits TLS protocol/cipher strength and certificate expiration, HTTP-to-HTTPS redirects, HSTS & CSP directive hygiene, cookie flags (`Secure`, `HttpOnly`, `SameSite`), SPF/DMARC/CAA DNS policies, `/.well-known/security.txt`, and client-side HTML assets (mixed content, missing SRI, unsafe `target="_blank"`, outdated JS libraries), computing a weighted **0–100 score** and **`A+`–`F` grade**.
-- **✅ Non-Destructive Defensive Checks**:
-  - Audits exposed misconfiguration paths (`.git/HEAD`, `.env`, `server-status`, `swagger.json`, `openapi.json`), insecure legacy HTTP methods (`TRACE`/`TRACK`), verbose stack trace disclosure via benign boundary inputs, unencoded benign marker reflection, unvalidated redirects using RFC 2606 `example.invalid`, and passive server/cache-control rules.
+- **✅ Non-Destructive Defensive Checks & ROE Pacing**:
+  - Audits exposed misconfiguration paths (`.git/HEAD`, `.env`, `.DS_Store`, `server-status`, `swagger.json`, `openapi.json`, `v2/api-docs`, `v3/api-docs`, `graphql`, `.well-known/openid-configuration`, `wp-json/wp/v2/users`, `xmlrpc.php`), insecure legacy HTTP methods (`TRACE`/`TRACK`), unkeyed `X-Forwarded-Host` reflection, exposed JS source maps, client-side secret leaks (strictly redacted), unsafe `postMessage` patterns, and unvalidated redirects using RFC 2606 `example.invalid` — with built-in `--max-rps` pacing and custom `--header` ROE tags.
+- **🌐 Passive Cloudflare Origin & Subdomain Takeover Recon**:
+  - Detects Cloudflare CDN fronting across A/AAAA/NS/CNAME/CF-RAY signals, flags direct origin IP leaks via MX, SPF (`ip4`/`ip6`/`a`/`mx`), Certificate Transparency (`crt.sh`), and unproxied subdomains (with wildcard DNS filtering), and checks 15 cloud provider dangling-CNAME fingerprints.
+- **🧭 129-Scenario Defensive Catalog & Scope-to-Burp Planner**:
+  - Includes `modules/scenario_catalog.py` (`--scenarios`) covering Common, Uncommon, Rare, and Edge-Case security scenarios across Auth/OIDC/JWT/PKI, API Gateways/GraphQL/WebSockets, Cache/Smuggling, Cloud/DNS, Injection/SSRF, and Business Logic, plus `modules/scope_planner.py` (`--plan-scope`) generating prioritized Bug-Type Blueprints and ready-to-import Burp Suite Project Options JSON configs.
 - **🔎 CVE & Threat Intelligence Correlation**:
   - Queries **NIST NVD REST API v2** (supporting CVSS v4.0, v3.1, v3.0, v2.0) and **CISA KEV** catalog, checks GitHub for domain-referencing secret leaks (when `github_token` is provided), and supports opt-in passive threat-intel APIs (**urlscan.io**, **VirusTotal**, **AbuseIPDB**, **GreyNoise**).
   - Automatically skips external OSINT and third-party threat-intel queries for private/internal targets (`localhost`, `.local`, `.internal`, RFC 1918/loopback IPs).
@@ -89,6 +93,8 @@ bughunter-ai/
 │   ├── ai_engine/
 │   │   └── engine.py          # Defensive AI routing (Ollama local LLM, Gemini, OpenAI)
 │   ├── defensive_rules.py     # Defensive audit catalog, tech-stack prioritization & text normalization
+│   ├── scenario_catalog.py    # 129-entry Common/Uncommon/Rare/Edge-Case defensive scenario taxonomy
+│   ├── scope_planner.py       # Scope-to-Bug-Type matrix & Burp Suite Project Options JSON builder
 │   ├── pipeline.py            # Automated 6-phase defensive pipeline orchestrator
 │   └── reporter.py            # CSP-safe HTML, Markdown, JSON & prioritized remediation reports
 ├── db/
@@ -152,6 +158,9 @@ Or run a headless CLI audit:
 ```bash
 python main.py --target example.com --no-ai
 python main.py --target https://app.example.com --posture-only --free-apis --out ./audit_out
+python main.py --target https://api.example.com --header "X-Bug-Bounty: h1-handle" --max-rps 2.0 --no-ai
+python main.py --scenarios kong
+python main.py --plan-scope scope.json --program demo --out reports/scope_demo
 ```
 
 ### 4. Running the Test Suite

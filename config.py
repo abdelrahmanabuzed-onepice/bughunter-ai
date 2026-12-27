@@ -30,6 +30,7 @@ DEFAULTS = {
     "timeout": 10,
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "custom_headers": {},             # e.g. {"X-Authorized-Audit": "Internal-Security-Team"}
+    "max_rps": 0.0,                   # 0.0 = unlimited; set e.g. 2.0 for Bug Bounty ROE pacing
     "follow_redirects": True,
     "verify_ssl": True,
     "allow_private_targets": False,
@@ -128,6 +129,11 @@ def _normalize_config(cfg: dict) -> dict:
         out.update(cfg)
     out["threads"] = _clamp_int(out.get("threads"), DEFAULTS["threads"], 1, 64)
     out["timeout"] = _clamp_float(out.get("timeout"), float(DEFAULTS["timeout"]), 0.5, 120.0)
+    raw_rps = out.get("max_rps", 0.0)
+    if isinstance(raw_rps, bool) or raw_rps in (0, 0.0, "0", "0.0", None, ""):
+        out["max_rps"] = 0.0
+    else:
+        out["max_rps"] = _clamp_float(raw_rps, 0.0, 0.1, 100.0)
     out["font_size"] = _clamp_int(out.get("font_size"), DEFAULTS["font_size"], 8, 36)
     return out
 
