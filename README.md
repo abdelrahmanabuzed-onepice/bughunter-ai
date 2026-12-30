@@ -6,6 +6,9 @@
 [![AI Engine](https://img.shields.io/badge/Local_AI-Ollama%20%7C%20Qwen2.5-orange.svg)](https://ollama.ai/)
 [![Database](https://img.shields.io/badge/Storage-SQLite3-lightgrey.svg)](https://sqlite.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Commercial Bundle](https://img.shields.io/badge/Gumroad-Commercial_Kit_%2429-ff90e8?logo=gumroad&logoColor=black)](https://abuzed17.gumroad.com/l/bughunter-ai-defensive-security-audit-kit)
+
+> **Commercial Support & Packaged Kit:** Need the packaged audit workstation with `BUYER_QUICKSTART.md`, commercial agency license, and priority setup support? Get it on **[Gumroad](https://abuzed17.gumroad.com/l/bughunter-ai-defensive-security-audit-kit)**.
 
 **BugHunter AI v2.2.0** is a security posture auditing and authorized-testing workstation built for defensive posture reviews, Bug Bounty scope triage, CVE/CISA KEV correlation, configuration hardening, and isolated XSS verification against authorized targets (`--xss` mode). It combines passive reconnaissance, Cloudflare origin-exposure & dangling-CNAME auditing, TLS/HTTP/email/HTML posture scoring, a **129-scenario defensive & edge-case catalog**, scope-to-Burp config planning, NVD CVE & CISA KEV correlation, non-destructive defensive checks, and **local, air-gapped LLMs via Ollama** (with optional Gemini/OpenAI fallback) to produce doctor-ready HTML, Markdown, JSON, and SARIF reports.
 

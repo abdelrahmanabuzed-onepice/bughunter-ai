@@ -729,6 +729,7 @@ def audit_input_reflection(url: str, params: dict, callback=None) -> list[dict]:
     for param in params:
         test_params = {**params, param: AUDIT_REFLECTION_MARKER}
         try:
+            apply_roe_throttle()
             resp = requests.get(
                 url,
                 params=test_params,
@@ -780,10 +781,11 @@ def audit_redirect_validation(url: str, params: dict, callback=None) -> list[dic
     if not params:
         return findings
 
-    redirect_params = [
-        p for p in params
-        if any(kw in p.lower() for kw in REDIRECT_PARAM_KEYWORDS)
-    ]
+    redirect_re = re.compile(
+        r"(?:^|[_-])(?:" + "|".join(re.escape(kw) for kw in REDIRECT_PARAM_KEYWORDS) + r")(?:$|[_-])",
+        re.IGNORECASE,
+    )
+    redirect_params = [p for p in params if redirect_re.search(p)]
     for param in redirect_params:
         test_params = {**params, param: SAFE_REDIRECT_TARGET}
         try:
